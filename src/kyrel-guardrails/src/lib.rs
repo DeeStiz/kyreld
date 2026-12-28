@@ -166,7 +166,17 @@ pub fn analyze_command(command: &str, host: &HostSafetyProfile) -> CommandEvalua
 
     // Split into rough command segments on shell control operators
     for segment in split_shell_segments(&lower) {
-        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        // Decode shell words without executing expansions. An incomplete word
+        // (including a quoted separator split above) cannot be approved remotely.
+        let Some(words) = shlex::split(segment) else {
+            matched.push(MatchedRule {
+                rule_id: "shell.ambiguous_quoting",
+                risk: RiskLevel::Destructive,
+                reason: "Review complex shell quoting in the app",
+            });
+            continue;
+        };
+        let tokens: Vec<&str> = words.iter().map(String::as_str).collect();
         if tokens.is_empty() {
             continue;
         }
@@ -461,13 +471,30 @@ pub fn redact_secrets(input: &str) -> RedactionResult {
     let pass1 = redact_pem_blocks(input, &mut record);
     // Pass 2: Line-oriented & inline tokens.
     let mut out = String::with_capacity(pass1.len());
-    for (idx, line) in pass1.split_inclusive('\n').enumerate() {
-        let _ = idx;
-        let scrubbed = redact_line(line, &mut record);
-        out.push_str(&scrubbed);
-    }
-    if pass1.is_empty() {
-        out.clear();
+    let mut quote = None;
+    let mut continuing = false;
+    for line in pass1.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        // Inspect original text before URI or token replacements can remove
+        // delimiters. Only a sensitive assignment starts multiline masking.
+        let start = if continuing {
+            Some(0)
+        } else {
+            secret_value_start(body)
+        };
+        if let Some(start) = start {
+            if !continuing {
+                record(SecretKind::EnvSecretAssignment);
+                out.push_str(&redact_line(&body[..start], &mut record));
+            }
+            out.push_str("[REDACTED:ENV_SECRET]");
+            continuing = continues_secret(&body[start..], &mut quote);
+        } else {
+            out.push_str(&redact_line(body, &mut record));
+        }
+        if line.ends_with('\n') {
+            out.push('\n');
+        }
     }
 
     let findings = counts
@@ -530,24 +557,25 @@ fn redact_pem_blocks<F: FnMut(SecretKind)>(input: &str, record: &mut F) -> Strin
 }
 
 fn redact_line<F: FnMut(SecretKind)>(line: &str, record: &mut F) -> String {
-    let (body, newline) = if let Some(stripped) = line.strip_suffix('\n') {
-        (stripped, "\n")
-    } else {
-        (line, "")
-    };
+    let headers = redact_bearer_headers(line, record);
+    let uris = redact_credential_uris(&headers, record);
+    redact_inline_tokens(&uris, record)
+}
 
-    // Pass 2a: Authorization: Bearer / Basic headers
-    let s1 = redact_bearer_headers(body, record);
-    // Pass 2b: Credentialed URIs (scheme://user:pass@host)
-    let s2 = redact_credential_uris(&s1, record);
-    // Pass 2c: Sensitive env key=value assignments
-    let s3 = redact_env_assignments(&s2, record);
-    // Pass 2d: Token-level scan (JWT, GitHub, AWS, sk-*, xox*)
-    let s4 = redact_inline_tokens(&s3, record);
-
-    let mut out = s4;
-    out.push_str(newline);
-    out
+fn continues_secret(value: &str, quote: &mut Option<char>) -> bool {
+    let mut escaped = false;
+    for ch in value.trim_end_matches('\r').chars() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' && *quote != Some('\'') {
+            escaped = true;
+        } else if *quote == Some(ch) {
+            *quote = None;
+        } else if quote.is_none() && matches!(ch, '\'' | '"') {
+            *quote = Some(ch);
+        }
+    }
+    escaped || quote.is_some()
 }
 
 fn redact_bearer_headers<F: FnMut(SecretKind)>(line: &str, record: &mut F) -> String {
@@ -616,7 +644,7 @@ fn redact_credential_uris<F: FnMut(SecretKind)>(line: &str, record: &mut F) -> S
     result
 }
 
-fn redact_env_assignments<F: FnMut(SecretKind)>(line: &str, record: &mut F) -> String {
+fn secret_value_start(line: &str) -> Option<usize> {
     const SENSITIVE_KEYS: &[&str] = &[
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
@@ -657,12 +685,9 @@ fn redact_env_assignments<F: FnMut(SecretKind)>(line: &str, record: &mut F) -> S
         if matches!(value, "" | "\"\"" | "''" | "[REDACTED:ENV_SECRET]") {
             continue;
         }
-        // Values may contain spaces, quotes or shell expansions. Keep the
-        // existing conservative policy of masking through the end of the line.
-        record(SecretKind::EnvSecretAssignment);
-        return format!("{}[REDACTED:ENV_SECRET]", &line[..=eq]);
+        return Some(eq + 1);
     }
-    line.to_owned()
+    None
 }
 
 fn redact_inline_tokens<F: FnMut(SecretKind)>(line: &str, record: &mut F) -> String {
@@ -851,6 +876,28 @@ mod tests {
                 RiskLevel::Destructive
             );
         }
+    }
+
+    #[test]
+    fn quoted_arguments_have_the_same_risk_as_shell_words() {
+        let dev = HostSafetyProfile::development("dev-box");
+        for cmd in [
+            "rm '-rf' ./dist",
+            r#"rm "-r" '-f' ./dist"#,
+            r"r\m -r\f ./dist",
+            "rm '-r'f ./dist",
+            "rm '-rf",
+        ] {
+            assert_eq!(analyze_command(cmd, &dev).risk, RiskLevel::Destructive);
+        }
+        assert_eq!(
+            analyze_command("rm '-rf' '/'", &dev).risk,
+            RiskLevel::Critical
+        );
+        assert_eq!(
+            analyze_command("ls 'two words'", &dev).risk,
+            RiskLevel::Safe
+        );
     }
 
     #[test]

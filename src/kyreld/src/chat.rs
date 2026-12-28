@@ -301,6 +301,23 @@ fn clean(text: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn clean_masks_continued_assignments_until_the_value_ends() {
+        for value in [
+            "\\\ncredential",
+            "\\\r\nfirst\\\r\ncredential",
+            "'first\ncredential'",
+            "\"first\\\"\ncredential\"",
+            "\\\n'first\ncredential'",
+        ] {
+            let text = clean(&format!("before\nenv AWS_SECRET_ACCESS_KEY={value}\nafter"));
+            assert!(text.starts_with("before\nenv AWS_SECRET_ACCESS_KEY=[REDACTED:ENV_SECRET]"));
+            assert!(!text.contains("first") && !text.contains("credential"));
+            assert!(text.ends_with("\nafter"));
+        }
+        assert!(!clean("PASSWORD='start\ncredential").contains("credential"));
+    }
+
     fn write(home: &Path, path: &str, lines: &[&str]) {
         let path = home.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();

@@ -542,6 +542,7 @@ mod tests {
         assert_eq!(risk("Bash", json!({ "command": "ls" })), 0);
         assert!(risk("Bash", json!({ "command": "rm -rf /" })) >= 2);
         for command in [
+            "rm '-rf' /tmp/project",
             "sudo -u root rm -rf /tmp/project",
             "env -i rm -rf /tmp/project",
             "sudo --unknown rm -rf /tmp/project",
