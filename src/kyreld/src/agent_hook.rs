@@ -329,7 +329,7 @@ mod tests {
             let mut daemon = DaemonState::new("dev", false, PushRelayKind::Ntfy).unwrap();
             let phone = HybridKeypairBundle::generate("phone").unwrap();
             if paired {
-                daemon.pair_phone(phone.public_bundle());
+                daemon.pair_phone(phone.public_bundle()).unwrap();
             }
             let state = Arc::new(Mutex::new(daemon));
             let listener = bind_restricted_unix_listener(&socket).await.unwrap();

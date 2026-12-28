@@ -736,7 +736,7 @@ mod tests {
         let phone_kp = HybridKeypairBundle::generate("iphone-18-pm").unwrap();
         let host_pub = {
             let mut g = state.lock().await;
-            g.pair_phone(phone_kp.public_bundle());
+            g.pair_phone(phone_kp.public_bundle()).unwrap();
             g.host_keypair.public_bundle()
         };
 

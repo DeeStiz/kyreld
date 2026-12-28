@@ -143,29 +143,29 @@ impl DaemonState {
         self.relay_client = Some(client);
     }
 
-    pub fn pair_phone(&mut self, phone_public: HybridPublicBundle) {
-        self.paired_phone = Some(phone_public.clone());
-        if let Some(ref dir) = self.state_dir
-            && let Ok(payload) = kyrel_protocol::PairingUriPayload::from_host_bundle(
+    pub fn pair_phone(&mut self, phone_public: HybridPublicBundle) -> Result<(), String> {
+        if let Some(ref dir) = self.state_dir {
+            let payload = kyrel_protocol::PairingUriPayload::from_host_bundle(
                 &self.host_label,
                 &self.host_keypair.public_bundle(),
                 self.relay,
                 &self.relay_url,
-            )
-        {
+            )?;
             let persisted = PersistedPairingState {
                 version: kyrel_protocol::PairingUriPayload::VERSION,
                 host_label: self.host_label.clone(),
                 relay: self.relay,
                 relay_url: self.relay_url.clone(),
                 host_keypair: self.host_keypair.clone(),
-                paired_phone: Some(phone_public),
+                paired_phone: Some(phone_public.clone()),
                 sas_code: payload.sas_code.clone(),
                 pair_uri: payload.to_uri(),
                 updated_at_epoch_ms: now_epoch_ms(),
             };
-            let _ = save_pairing_state(dir, &persisted);
+            save_pairing_state(dir, &persisted)?;
         }
+        self.paired_phone = Some(phone_public);
+        Ok(())
     }
 
     pub fn register_diff(
@@ -376,7 +376,9 @@ pub async fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, req: RpcRequest) -> R
             "pair.register_phone" => {
                 match serde_json::from_value::<HybridPublicBundle>(req.params.clone()) {
                     Ok(bundle) => {
-                        guard.pair_phone(bundle);
+                        if let Err(err) = guard.pair_phone(bundle) {
+                            return RpcResponse::err(req.id, err);
+                        }
                         RpcResponse::ok(
                             req.id.clone(),
                             json!({
@@ -914,4 +916,62 @@ fn approval_requests_enforce_review_independently_of_caller_risk() {
             .unwrap();
         assert_eq!(payload.lock_screen_approvable(), allowed);
     }
+}
+
+#[tokio::test]
+async fn failed_registration_preserves_the_previous_phone() {
+    use crate::pairing::load_pairing_state;
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!(
+        "kyreld-registration-{}-{}",
+        std::process::id(),
+        now_epoch_ms()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let mut daemon = DaemonState::new("dev", false, PushRelayKind::UnifiedPush).unwrap();
+    daemon.state_dir = Some(dir.clone());
+    let state = Arc::new(Mutex::new(daemon));
+    let register = |phone: &HybridPublicBundle| {
+        dispatch_rpc(
+            &state,
+            RpcRequest {
+                id: phone.key_id.clone(),
+                method: "pair.register_phone".into(),
+                params: serde_json::to_value(phone).unwrap(),
+            },
+        )
+    };
+    let first = HybridKeypairBundle::generate("first")
+        .unwrap()
+        .public_bundle();
+    let second = HybridKeypairBundle::generate("second")
+        .unwrap()
+        .public_bundle();
+    assert!(register(&first).await.ok);
+
+    // Block creation of the staging file, even when tests run as root.
+    let blocker = dir.join(format!(".pairing-{}.tmp", std::process::id()));
+    fs::create_dir(&blocker).unwrap();
+    let failed = register(&second).await;
+    assert!(!failed.ok && failed.result.is_none());
+    assert!(
+        failed
+            .error
+            .unwrap()
+            .contains("create private pairing file")
+    );
+    assert_eq!(state.lock().await.paired_phone.as_ref(), Some(&first));
+    assert_eq!(
+        load_pairing_state(&dir).unwrap().unwrap().paired_phone,
+        Some(first)
+    );
+
+    fs::remove_dir(blocker).unwrap();
+    assert!(register(&second).await.ok);
+    assert_eq!(
+        load_pairing_state(&dir).unwrap().unwrap().paired_phone,
+        Some(second)
+    );
+    fs::remove_dir_all(dir).unwrap();
 }
