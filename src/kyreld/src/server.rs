@@ -230,6 +230,11 @@ impl DaemonState {
         risk_level: u8,
         now_epoch_ms: u64,
     ) -> Result<(ApprovalRequestPayload, Option<SignedHybridEnvelope>), String> {
+        // Both RPC entry points must preserve the review requirement even if
+        // the caller omits or understates the risk.
+        let minimum =
+            kyrel_guardrails::approval_risk(command_preview.as_deref().unwrap_or_default());
+        let risk_level = risk_level.max(minimum as u8);
         let payload = ApprovalRequestPayload::from_provider(
             request_id,
             session_id,
@@ -509,7 +514,8 @@ pub async fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, req: RpcRequest) -> R
                     .params
                     .get("risk_level")
                     .and_then(Value::as_u64)
-                    .unwrap_or(0) as u8;
+                    .and_then(|risk| u8::try_from(risk).ok())
+                    .unwrap_or(2);
 
                 match guard.emit_approval_request(
                     request_id,
@@ -563,7 +569,8 @@ pub async fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, req: RpcRequest) -> R
                     .params
                     .get("risk_level")
                     .and_then(Value::as_u64)
-                    .unwrap_or(0) as u8;
+                    .and_then(|risk| u8::try_from(risk).ok())
+                    .unwrap_or(2);
 
                 match event.to_ascii_lowercase().as_str() {
                     "approval" | "blocked" => {
@@ -878,5 +885,33 @@ pub async fn serve_listener(listener: UnixListener, state: Arc<Mutex<DaemonState
         tokio::spawn(async move {
             handle_client(stream, state).await;
         });
+    }
+}
+
+#[test]
+fn approval_requests_enforce_review_independently_of_caller_risk() {
+    let mut state = DaemonState::new("dev", false, PushRelayKind::UnifiedPush).unwrap();
+    for (index, (command, risk, allowed)) in [
+        (Some("ls -la ./src"), 0, true),
+        (Some("nice rm -rf /tmp/project"), 0, false),
+        (Some("unknown-wrapper ls"), 0, false),
+        (Some("ls"), 3, false),
+        (None, 0, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (payload, _) = state
+            .emit_approval_request(
+                index.to_string(),
+                "session",
+                &AgentProvider::ClaudeCode,
+                "review",
+                command.map(str::to_owned),
+                risk,
+                1,
+            )
+            .unwrap();
+        assert_eq!(payload.lock_screen_approvable(), allowed);
     }
 }

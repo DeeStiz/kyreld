@@ -982,6 +982,8 @@ mod tests {
         assert!(plan_put.ok);
 
         // 3. Emit approval request -> receive real ML-KEM-768+X25519+Ed25519 envelope.
+        // The live listener prunes expired approvals against the system clock.
+        let start = now_epoch_ms();
         let emit = rpc_call(
             &mut w,
             &mut lines,
@@ -995,7 +997,7 @@ mod tests {
                     "summary": "Apply production migration",
                     "command_preview": "sqlx migrate run",
                     "risk_level": 2,
-                    "now_epoch_ms": 500_000
+                    "now_epoch_ms": start
                 }),
             },
         )
@@ -1011,7 +1013,7 @@ mod tests {
             &host_env,
             &phone_kp,
             &host_pub.ed25519_pk_b64,
-            501_000,
+            start + 1_000,
             &mut phone_guard,
         )
         .unwrap();
@@ -1024,7 +1026,7 @@ mod tests {
             request_id: "req-deploy-7".into(),
             decision: SignedDecisionKind::ApproveOnce,
             comment: Some("Reviewed SQL diff".into()),
-            decided_at_epoch_ms: 502_000,
+            decided_at_epoch_ms: start + 2_000,
             unlocked_in_app_biometric_verified: true,
         };
         let decision_env = seal_signed_envelope(
@@ -1032,7 +1034,7 @@ mod tests {
             &host_pub,
             &phone_kp,
             1,
-            502_000,
+            start + 2_000,
             DEFAULT_APPROVAL_TTL_MS,
             PushRelayKind::UnifiedPush,
         )
@@ -1046,12 +1048,12 @@ mod tests {
                 method: "approval.respond_signed".into(),
                 params: serde_json::json!({
                     "envelope": decision_env,
-                    "now_epoch_ms": 503_000
+                    "now_epoch_ms": start + 3_000
                 }),
             },
         )
         .await;
-        assert!(resp_ok.ok);
+        assert!(resp_ok.ok, "{:?}", resp_ok.error);
 
         // 5. Replaying the same signed decision envelope MUST fail!
         let replay_resp = rpc_call(
@@ -1062,7 +1064,7 @@ mod tests {
                 method: "approval.respond_signed".into(),
                 params: serde_json::json!({
                     "envelope": decision_env,
-                    "now_epoch_ms": 504_000
+                    "now_epoch_ms": start + 4_000
                 }),
             },
         )

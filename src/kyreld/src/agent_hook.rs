@@ -4,7 +4,7 @@
 //! so the hook prints nothing and the agent keeps its normal local permission prompt.
 
 use crate::server::{RpcRequest, RpcResponse};
-use kyrel_guardrails::{HostSafetyProfile, RiskLevel, analyze_command};
+use kyrel_guardrails::{RiskLevel, approval_risk};
 use kyrel_protocol::{AgentProvider, ApprovalDecisionPayload, SignedDecisionKind, hides_content};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -90,8 +90,7 @@ fn approval_prompt(agent: &AgentProvider, stdin: &str) -> Result<ApprovalPrompt,
         .as_str()
         .is_some_and(|p| p != "use_default");
     let risk = if request.tool_name == "Bash" && !unsandboxed {
-        let host = HostSafetyProfile::development("agent");
-        analyze_command(&command_preview, &host).risk
+        approval_risk(&command_preview)
     } else {
         // File edits and MCP calls have no command analysis, so require an unlocked review too.
         RiskLevel::Destructive
@@ -391,15 +390,16 @@ mod tests {
 
     #[tokio::test]
     async fn signed_decisions_reach_the_agent() {
-        for (kind, behavior) in [
-            (SignedDecisionKind::ApproveOnce, "allow"),
-            (SignedDecisionKind::Deny, "deny"),
+        for (command, unlocked, kind, behavior) in [
+            ("ls", false, SignedDecisionKind::ApproveOnce, "allow"),
+            ("cargo test", true, SignedDecisionKind::ApproveOnce, "allow"),
+            ("ls", false, SignedDecisionKind::Deny, "deny"),
         ] {
             let fixture = Fixture::new(true).await;
-            let stdin = input("Bash", json!({ "command": "cargo test" }));
+            let stdin = input("Bash", json!({ "command": command }));
             let (output, answered) = tokio::join!(
                 fixture.ask(&stdin, Duration::from_secs(10)),
-                fixture.answer(kind, false)
+                fixture.answer(kind, unlocked)
             );
             answered.unwrap();
             let output = output.unwrap().unwrap();
@@ -422,7 +422,7 @@ mod tests {
             .lock()
             .await
             .set_relay_client(Arc::new(client));
-        let stdin = input("Bash", json!({ "command": "cargo test" }));
+        let stdin = input("Bash", json!({ "command": "ls" }));
         let started = Instant::now();
         let (output, answered) = tokio::join!(
             fixture.ask(&stdin, Duration::from_secs(10)),
@@ -560,6 +560,12 @@ mod tests {
             "for item in one two; do rm -rf /tmp/project; done",
             "! rm -rf /tmp/project",
             "time rm -rf /tmp/project",
+            "nice rm -rf /tmp/project",
+            "nice -n 5 rm -rf /tmp/project",
+            "unknown-wrapper ls",
+            "cargo test",
+            "./ls",
+            "ls; pwd",
             "sudo --unknown rm -rf /tmp/project",
         ] {
             assert!(risk("Bash", json!({ "command": command })) >= 2);

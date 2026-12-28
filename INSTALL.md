@@ -39,6 +39,8 @@ systemctl --user enable --now kyreld
 
 ## 3. Connect your agent
 
+On non-production hosts, only simple, low-risk invocations of `ls`, `pwd`, `echo`, `whoami`, `id` and `uname` can be approved from the lock screen. Wrappers, shell syntax and other commands require you to unlock and review in Kyrel. Production hosts always require unlocked review.
+
 **Claude Code.** Merge this into `~/.claude/settings.json`:
 
 ```json

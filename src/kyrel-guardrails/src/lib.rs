@@ -107,7 +107,7 @@ fn command_index(tokens: &[&str]) -> Option<usize> {
         let wrapper = executable_name(token);
         if !matches!(
             wrapper,
-            "sudo" | "doas" | "env" | "nohup" | "command" | "exec" | "builtin"
+            "sudo" | "doas" | "env" | "nohup" | "nice" | "command" | "exec" | "builtin"
         ) {
             return Some(i);
         }
@@ -119,6 +119,17 @@ fn command_index(tokens: &[&str]) -> Option<usize> {
             i += 1;
             match (wrapper, option) {
                 (_, "--") => break,
+                ("nice", "-n" | "--adjustment") => {
+                    tokens.get(i)?.parse::<i32>().ok()?;
+                    i += 1;
+                }
+                ("nice", flag) => {
+                    flag.strip_prefix("--adjustment=")
+                        .or_else(|| flag.strip_prefix("-n"))
+                        .or_else(|| flag.strip_prefix('-'))?
+                        .parse::<i32>()
+                        .ok()?;
+                }
                 ("command", "-v") => return Some(tokens.len()), // -v and -V only query names
                 ("command", "-p") | ("exec", "-c" | "-l") => {}
                 ("sudo" | "doas", "-u")
@@ -480,6 +491,25 @@ pub fn analyze_command(command: &str, host: &HostSafetyProfile) -> CommandEvalua
         decision,
         production_lock_triggered,
         matched_rules: matched,
+    }
+}
+
+/// A missing rule in the general analyzer is insufficient for lock-screen approval.
+/// Only accept a single simple command with literal arguments, without wrappers.
+pub fn approval_risk(command: &str) -> RiskLevel {
+    let risk = analyze_command(command, &HostSafetyProfile::development("agent")).risk;
+    let literal = command
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" ./_-:".contains(&b));
+    if literal
+        && matches!(
+            command.split_ascii_whitespace().next(),
+            Some("ls" | "pwd" | "echo" | "whoami" | "id" | "uname")
+        )
+    {
+        risk
+    } else {
+        risk.max(RiskLevel::Destructive)
     }
 }
 
@@ -947,6 +977,11 @@ mod tests {
             "sudo -u root rm",
             "env -i rm",
             "command rm",
+            "nice rm",
+            "/usr/bin/nice -n 10 -- /bin/rm",
+            "nice -n-5 rm",
+            "nice --adjustment=5 sudo rm",
+            "nice -10 rm",
             "command -p -- /bin/rm",
             "builtin command exec rm",
             "/usr/bin/env -i sudo --user root -- /bin/rm",
@@ -1006,6 +1041,15 @@ mod tests {
     #[test]
     fn wrapper_flags_are_not_mistaken_for_commands() {
         let dev = HostSafetyProfile::development("dev-box");
+        assert_eq!(analyze_command("nice -n 5 ls", &dev).risk, RiskLevel::Safe);
+        assert_eq!(
+            analyze_command("nice -n 5 rm -rf /", &dev).risk,
+            RiskLevel::Critical
+        );
+        assert_eq!(
+            analyze_command("nice --unknown ls", &dev).risk,
+            RiskLevel::Destructive
+        );
         assert_eq!(analyze_command("command -v rm", &dev).risk, RiskLevel::Safe);
         assert_eq!(
             analyze_command("command -p rm -rf /", &dev).risk,
