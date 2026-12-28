@@ -540,6 +540,7 @@ mod tests {
                 .risk_level
         };
         assert_eq!(risk("Bash", json!({ "command": "ls" })), 0);
+        assert_eq!(risk("Bash", json!({ "command": "echo if then else" })), 0);
         assert!(risk("Bash", json!({ "command": "rm -rf /" })) >= 2);
         for command in [
             "rm '-rf' /tmp/project",
@@ -553,6 +554,12 @@ mod tests {
             "builtin eval 'rm -rf /tmp/project'",
             "env bash -c 'rm -rf /tmp/project'",
             "source ./tasks.sh",
+            "if true; then rm -rf /tmp/project; fi",
+            "if false; then ls; elif true; then rm -rf /tmp/project; fi",
+            "while true; do rm -rf /tmp/project; done",
+            "for item in one two; do rm -rf /tmp/project; done",
+            "! rm -rf /tmp/project",
+            "time rm -rf /tmp/project",
             "sudo --unknown rm -rf /tmp/project",
         ] {
             assert!(risk("Bash", json!({ "command": command })) >= 2);

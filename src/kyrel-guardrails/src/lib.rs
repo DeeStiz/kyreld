@@ -242,6 +242,16 @@ pub fn analyze_command(command: &str, host: &HostSafetyProfile) -> CommandEvalua
         let args = &tokens[idx + 1..];
 
         match cmd {
+            // Splitting a list does not isolate the commands after reserved words.
+            "if" | "then" | "elif" | "else" | "fi" | "case" | "in" | "esac" | "for" | "select"
+            | "while" | "until" | "do" | "done" | "function" | "coproc" | "time" | "!" | "[["
+            | "]]" => {
+                matched.push(MatchedRule {
+                    rule_id: "shell.control_flow",
+                    risk: RiskLevel::Destructive,
+                    reason: "Review shell control flow in the app",
+                });
+            }
             // These commands interpret another script or command string. The outer
             // token stream cannot establish the risk of what they will run.
             "eval" | "source" | "." | "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "ash"
