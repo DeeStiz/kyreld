@@ -80,7 +80,6 @@ pub struct DaemonState {
     pub plans: BTreeMap<String, MarkdownPlanDocument>,
     pub latest_diff_id: Option<String>,
     pub latest_plan_id: Option<String>,
-    pub pending_push_outbox: Vec<SignedHybridEnvelope>,
     pub relay_client: Option<Arc<PushRelayClient>>,
     pub state_dir: Option<PathBuf>,
 }
@@ -108,7 +107,6 @@ impl DaemonState {
             plans: BTreeMap::new(),
             latest_diff_id: None,
             latest_plan_id: None,
-            pending_push_outbox: Vec::new(),
             relay_client: None,
             state_dir: None,
         })
@@ -134,7 +132,6 @@ impl DaemonState {
             plans: BTreeMap::new(),
             latest_diff_id: None,
             latest_plan_id: None,
-            pending_push_outbox: Vec::new(),
             relay_client: None,
             state_dir,
         }
@@ -217,7 +214,6 @@ impl DaemonState {
             DEFAULT_APPROVAL_TTL_MS,
             self.relay,
         )?;
-        self.pending_push_outbox.push(env.clone());
         Ok(Some(env))
     }
 
@@ -260,7 +256,6 @@ impl DaemonState {
                 DEFAULT_APPROVAL_TTL_MS,
                 self.relay,
             )?;
-            self.pending_push_outbox.push(env.clone());
             Some(env)
         } else {
             None

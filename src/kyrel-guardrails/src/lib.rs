@@ -540,23 +540,36 @@ fn redact_line<F: FnMut(SecretKind)>(line: &str, record: &mut F) -> String {
 
 fn redact_bearer_headers<F: FnMut(SecretKind)>(line: &str, record: &mut F) -> String {
     let lower = line.to_ascii_lowercase();
-    for scheme in ["bearer ", "basic "] {
-        if let Some(pos) = lower.find(scheme) {
-            let token_start = pos + scheme.len();
-            let token_len = line[token_start..]
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}'))
-                .unwrap_or(line.len() - token_start);
-            if token_len >= 8 {
-                record(SecretKind::BearerCredential);
-                let mut out = String::with_capacity(line.len());
-                out.push_str(&line[..token_start]);
-                out.push_str("[REDACTED:BEARER_TOKEN]");
-                out.push_str(&line[token_start + token_len..]);
-                return out;
-            }
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0;
+    for (pos, _) in lower.match_indices('b') {
+        if pos < cursor {
+            continue;
+        }
+        let Some(scheme) = ["bearer", "basic"]
+            .into_iter()
+            .find(|prefix| lower[pos..].starts_with(prefix))
+        else {
+            continue;
+        };
+        let rest = &line[pos + scheme.len()..];
+        let token = rest.trim_start_matches([' ', '\t']);
+        if token.len() == rest.len() {
+            continue;
+        }
+        let start = line.len() - token.len();
+        let len = token
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}'))
+            .unwrap_or(token.len());
+        if len >= 8 {
+            record(SecretKind::BearerCredential);
+            out.push_str(&line[cursor..start]);
+            out.push_str("[REDACTED:BEARER_TOKEN]");
+            cursor = start + len;
         }
     }
-    line.to_string()
+    out.push_str(&line[cursor..]);
+    out
 }
 
 fn redact_credential_uris<F: FnMut(SecretKind)>(line: &str, record: &mut F) -> String {
@@ -941,6 +954,16 @@ normal_line=hello world
         assert_eq!(
             redact_secrets("DEPLOY_TOKEN=hunter2").redacted,
             "DEPLOY_TOKEN=[REDACTED:ENV_SECRET]"
+        );
+    }
+
+    #[test]
+    fn redacts_repeated_and_mixed_credentials_on_one_line() {
+        let result = redact_secrets("é Bearer abcdefgh, BASIC  ijklmnop 'bearer\tqrstuvwx'");
+        assert_eq!(result.total_redactions(), 3);
+        assert_eq!(
+            result.redacted,
+            "é Bearer [REDACTED:BEARER_TOKEN], BASIC  [REDACTED:BEARER_TOKEN] 'bearer\t[REDACTED:BEARER_TOKEN]'"
         );
     }
 
