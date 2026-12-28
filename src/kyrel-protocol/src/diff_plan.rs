@@ -60,6 +60,7 @@ pub fn parse_unified_diff(ref_id: impl Into<String>, raw_diff: &str) -> UnifiedD
     let mut current_hunk: Option<DiffHunk> = None;
     let mut old_ln = 0u32;
     let mut new_ln = 0u32;
+    let mut remaining = (0u32, 0u32);
 
     let flush_hunk = |file: &mut Option<DiffFile>, hunk: &mut Option<DiffHunk>| {
         if let (Some(f), Some(h)) = (file.as_mut(), hunk.take()) {
@@ -89,7 +90,9 @@ pub fn parse_unified_diff(ref_id: impl Into<String>, raw_diff: &str) -> UnifiedD
                 deletions: 0,
                 hunks: Vec::new(),
             });
-        } else if let Some(rest) = line.strip_prefix("+++ ") {
+        } else if current_hunk.is_none()
+            && let Some(rest) = line.strip_prefix("+++ ")
+        {
             let path = rest.trim().strip_prefix("b/").unwrap_or(rest.trim());
             if path != "/dev/null" {
                 if let Some(ref mut f) = current_file {
@@ -103,11 +106,19 @@ pub fn parse_unified_diff(ref_id: impl Into<String>, raw_diff: &str) -> UnifiedD
                     });
                 }
             }
-        } else if line.starts_with("--- ") || line.starts_with("index ") {
-            continue;
+        } else if current_hunk.is_none() && line.starts_with("--- ") {
+            if current_file
+                .as_ref()
+                .is_some_and(|file| !file.hunks.is_empty())
+            {
+                flush_file(&mut files, &mut current_file, &mut current_hunk);
+            }
         } else if line.starts_with("@@ ") {
             flush_hunk(&mut current_file, &mut current_hunk);
-            let (os, ns) = parse_hunk_starts(line);
+            let mut ranges = line.split_whitespace().skip(1).map(parse_hunk_range);
+            let (os, old_count) = ranges.next().unwrap_or((1, 1));
+            let (ns, new_count) = ranges.next().unwrap_or((1, 1));
+            remaining = (old_count, new_count);
             old_ln = os;
             new_ln = ns;
             current_hunk = Some(DiffHunk {
@@ -124,6 +135,7 @@ pub fn parse_unified_diff(ref_id: impl Into<String>, raw_diff: &str) -> UnifiedD
                     new_line: Some(new_ln),
                     text: added.to_string(),
                 });
+                remaining.1 = remaining.1.saturating_sub(1);
                 new_ln = new_ln.saturating_add(1);
                 if let Some(ref mut f) = current_file {
                     f.additions = f.additions.saturating_add(1);
@@ -135,6 +147,7 @@ pub fn parse_unified_diff(ref_id: impl Into<String>, raw_diff: &str) -> UnifiedD
                     new_line: None,
                     text: removed.to_string(),
                 });
+                remaining.0 = remaining.0.saturating_sub(1);
                 old_ln = old_ln.saturating_add(1);
                 if let Some(ref mut f) = current_file {
                     f.deletions = f.deletions.saturating_add(1);
@@ -146,9 +159,14 @@ pub fn parse_unified_diff(ref_id: impl Into<String>, raw_diff: &str) -> UnifiedD
                     new_line: Some(new_ln),
                     text: ctx.to_string(),
                 });
+                remaining.0 = remaining.0.saturating_sub(1);
                 old_ln = old_ln.saturating_add(1);
+                remaining.1 = remaining.1.saturating_sub(1);
                 new_ln = new_ln.saturating_add(1);
             }
+        }
+        if current_hunk.is_some() && remaining == (0, 0) {
+            flush_hunk(&mut current_file, &mut current_hunk);
         }
     }
 
@@ -164,21 +182,10 @@ pub fn parse_unified_diff(ref_id: impl Into<String>, raw_diff: &str) -> UnifiedD
     }
 }
 
-fn parse_hunk_starts(header: &str) -> (u32, u32) {
-    let mut old_start = 1u32;
-    let mut new_start = 1u32;
-    for token in header.split_whitespace() {
-        if let Some(rest) = token.strip_prefix('-') {
-            if let Some(num) = rest.split(',').next().and_then(|n| n.parse::<u32>().ok()) {
-                old_start = num;
-            }
-        } else if let Some(rest) = token.strip_prefix('+')
-            && let Some(num) = rest.split(',').next().and_then(|n| n.parse::<u32>().ok())
-        {
-            new_start = num;
-        }
-    }
-    (old_start, new_start)
+fn parse_hunk_range(token: &str) -> (u32, u32) {
+    let mut parts = token.trim_start_matches(['-', '+']).split(',');
+    let mut number = || parts.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+    (number(), number())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +263,22 @@ pub fn parse_markdown_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_like_changes_stay_in_their_hunk() {
+        let raw = "--- a/one\n+++ b/one\n@@ -2,2 +3,2 @@\n--- old\n+++ new\n keep\n--- a/two\n+++ b/two\n@@ -0,0 +1 @@\n+next";
+        let doc = parse_unified_diff("headers", raw);
+        assert_eq!(doc.files.len(), 2);
+        let first = &doc.files[0];
+        assert_eq!(first.path, "one");
+        assert_eq!((first.additions, first.deletions), (1, 1));
+        let lines = &first.hunks[0].lines;
+        assert_eq!(lines[0].text, "-- old");
+        assert_eq!(lines[1].text, "++ new");
+        assert_eq!((lines[2].old_line, lines[2].new_line), (Some(3), Some(4)));
+        assert_eq!(doc.files[1].path, "two");
+        assert_eq!(doc.files[1].additions, 1);
+    }
 
     #[test]
     fn parses_git_unified_diff_and_generates_file_line_quotes() {

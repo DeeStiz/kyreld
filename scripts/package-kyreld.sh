@@ -82,6 +82,7 @@ case "${mode}" in
       cargo build --release --locked -p kyreld --target "${target}"
     done
     lipo -create -output "${WORK}/kyreld" target/{aarch64,x86_64}-apple-darwin/release/kyreld
+    xcrun strip -S "${WORK}/kyreld"
     if LC_ALL=C grep -aFq "$HOME/" "${WORK}/kyreld"; then echo "local path in binary" >&2; exit 1; fi
     codesign --force --options runtime --timestamp --identifier app.kyrel.kyreld --sign "Developer ID Application" "${WORK}/kyreld"
     codesign --verify --strict --verbose=2 "${WORK}/kyreld"

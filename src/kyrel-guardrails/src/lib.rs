@@ -90,6 +90,11 @@ pub fn is_safe_saved_command(command: &str) -> bool {
         && redact_secrets(command).total_redactions() == 0
 }
 
+fn executable_name(token: &str) -> &str {
+    let name = token.trim_matches(['\'', '"']);
+    name.rsplit('/').next().unwrap_or(name)
+}
+
 /// Deterministically evaluates a shell command before sending it to a remote PTY.
 pub fn analyze_command(command: &str, host: &HostSafetyProfile) -> CommandEvaluation {
     let trimmed = command.trim();
@@ -128,8 +133,12 @@ pub fn analyze_command(command: &str, host: &HostSafetyProfile) -> CommandEvalua
         // Skip leading sudo / doas / env prefixes
         let mut idx = 0;
         while idx < tokens.len()
-            && (matches!(tokens[idx], "sudo" | "doas" | "nohup" | "env")
-                || tokens[idx].starts_with('-') && idx > 0 && tokens[idx - 1] == "sudo"
+            && (matches!(
+                executable_name(tokens[idx]),
+                "sudo" | "doas" | "nohup" | "env"
+            ) || tokens[idx].starts_with('-')
+                && idx > 0
+                && executable_name(tokens[idx - 1]) == "sudo"
                 || tokens[idx].contains('='))
         {
             idx += 1;
@@ -137,7 +146,7 @@ pub fn analyze_command(command: &str, host: &HostSafetyProfile) -> CommandEvalua
         if idx >= tokens.len() {
             continue;
         }
-        let cmd = tokens[idx];
+        let cmd = executable_name(tokens[idx]);
         let args = &tokens[idx + 1..];
 
         match cmd {
@@ -801,6 +810,22 @@ mod tests {
         assert_eq!(eval.decision, ActionDecision::Allow);
         assert!(!eval.production_lock_triggered);
         assert!(eval.matched_rules.is_empty());
+    }
+
+    #[test]
+    fn executable_paths_keep_the_same_risk_as_bare_commands() {
+        let dev = HostSafetyProfile::development("dev-box");
+        for prefix in [
+            "/bin/rm",
+            "'/usr/bin/rm'",
+            "/usr/bin/sudo /bin/rm",
+            "/usr/bin/env /bin/rm",
+        ] {
+            assert_eq!(
+                analyze_command(&format!("{prefix} -rf ./dist"), &dev).risk,
+                RiskLevel::Destructive
+            );
+        }
     }
 
     #[test]
