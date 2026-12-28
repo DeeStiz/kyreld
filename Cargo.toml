@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = [
+  "src/kyrel-guardrails",
+  "src/kyrel-protocol",
+  "src/kyreld",
+]
+
+[workspace.package]
+version = "1.0.5"
+edition = "2024"
+authors = ["Kyrel Contributors"]
+homepage = "https://kyrel.app"
+rust-version = "1.89"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util"] }
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["alloc", "aws-lc-sys"] }
+base64ct = { version = "1.8.3", features = ["alloc"] }
+zeroize = "1.9.2"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "allow", priority = -1 }
