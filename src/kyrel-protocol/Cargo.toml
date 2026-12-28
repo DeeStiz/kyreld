@@ -1,0 +1,19 @@
+[package]
+name = "kyrel-protocol"
+description = "Layer 1 VT agentic protocol parsers (OSC 7501/133/7/52, DECSET 2026) and Layer 2 kyreld E2EE message schemas"
+version.workspace = true
+license = "MIT OR Apache-2.0"
+edition.workspace = true
+authors.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aws-lc-rs = { workspace = true }
+base64ct = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+zeroize = { workspace = true }
+
+[lints]
+workspace = true

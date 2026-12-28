@@ -1,0 +1,12 @@
+[package]
+name = "kyrel-guardrails"
+description = "Deterministic destructive-command interceptor, production safety lock, and local secret redactor for Kyrel"
+version.workspace = true
+license = "MIT OR Apache-2.0"
+edition.workspace = true
+authors.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

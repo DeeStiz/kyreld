@@ -1,0 +1,294 @@
+//! Structured Unified Diff & Markdown Plan schemas shared between `kyreld`, `kyrel-ffi`,
+//! Apple SwiftUI, and Android Jetpack Compose native companion viewers.
+//!
+//! Enables syntax-highlighted hunk folding and tap-to-quote `file:line` insertion directly
+//! into Kyrel's Smart Composer Bar.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffLineKind {
+    Context,
+    Added,
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+    pub text: String,
+}
+
+impl DiffLine {
+    /// Formats a tap-to-quote reference (`path:line`) for insertion into the Smart Composer Bar.
+    pub fn quote_reference(&self, file_path: &str) -> String {
+        let line_no = self.new_line.or(self.old_line).unwrap_or(1);
+        format!("{file_path}:{line_no}")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffHunk {
+    pub header: String,
+    pub old_start: u32,
+    pub new_start: u32,
+    pub lines: Vec<DiffLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffFile {
+    pub path: String,
+    pub additions: u32,
+    pub deletions: u32,
+    pub hunks: Vec<DiffHunk>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnifiedDiffDocument {
+    pub ref_id: String,
+    pub summary: String,
+    pub files: Vec<DiffFile>,
+}
+
+/// Parses standard `git diff` / unified diff output into structured files, hunks, and line numbers.
+pub fn parse_unified_diff(ref_id: impl Into<String>, raw_diff: &str) -> UnifiedDiffDocument {
+    let mut files: Vec<DiffFile> = Vec::new();
+    let mut current_file: Option<DiffFile> = None;
+    let mut current_hunk: Option<DiffHunk> = None;
+    let mut old_ln = 0u32;
+    let mut new_ln = 0u32;
+
+    let flush_hunk = |file: &mut Option<DiffFile>, hunk: &mut Option<DiffHunk>| {
+        if let (Some(f), Some(h)) = (file.as_mut(), hunk.take()) {
+            f.hunks.push(h);
+        }
+    };
+    let flush_file =
+        |files: &mut Vec<DiffFile>, file: &mut Option<DiffFile>, hunk: &mut Option<DiffHunk>| {
+            flush_hunk(file, hunk);
+            if let Some(f) = file.take() {
+                files.push(f);
+            }
+        };
+
+    for line in raw_diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush_file(&mut files, &mut current_file, &mut current_hunk);
+            let path = rest
+                .split_whitespace()
+                .nth(1)
+                .map(|p| p.strip_prefix("b/").unwrap_or(p))
+                .unwrap_or("unknown")
+                .to_string();
+            current_file = Some(DiffFile {
+                path,
+                additions: 0,
+                deletions: 0,
+                hunks: Vec::new(),
+            });
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            let path = rest.trim().strip_prefix("b/").unwrap_or(rest.trim());
+            if path != "/dev/null" {
+                if let Some(ref mut f) = current_file {
+                    f.path = path.to_string();
+                } else {
+                    current_file = Some(DiffFile {
+                        path: path.to_string(),
+                        additions: 0,
+                        deletions: 0,
+                        hunks: Vec::new(),
+                    });
+                }
+            }
+        } else if line.starts_with("--- ") || line.starts_with("index ") {
+            continue;
+        } else if line.starts_with("@@ ") {
+            flush_hunk(&mut current_file, &mut current_hunk);
+            let (os, ns) = parse_hunk_starts(line);
+            old_ln = os;
+            new_ln = ns;
+            current_hunk = Some(DiffHunk {
+                header: line.to_string(),
+                old_start: os,
+                new_start: ns,
+                lines: Vec::new(),
+            });
+        } else if let Some(ref mut hunk) = current_hunk {
+            if let Some(added) = line.strip_prefix('+') {
+                hunk.lines.push(DiffLine {
+                    kind: DiffLineKind::Added,
+                    old_line: None,
+                    new_line: Some(new_ln),
+                    text: added.to_string(),
+                });
+                new_ln = new_ln.saturating_add(1);
+                if let Some(ref mut f) = current_file {
+                    f.additions = f.additions.saturating_add(1);
+                }
+            } else if let Some(removed) = line.strip_prefix('-') {
+                hunk.lines.push(DiffLine {
+                    kind: DiffLineKind::Removed,
+                    old_line: Some(old_ln),
+                    new_line: None,
+                    text: removed.to_string(),
+                });
+                old_ln = old_ln.saturating_add(1);
+                if let Some(ref mut f) = current_file {
+                    f.deletions = f.deletions.saturating_add(1);
+                }
+            } else if let Some(ctx) = line.strip_prefix(' ') {
+                hunk.lines.push(DiffLine {
+                    kind: DiffLineKind::Context,
+                    old_line: Some(old_ln),
+                    new_line: Some(new_ln),
+                    text: ctx.to_string(),
+                });
+                old_ln = old_ln.saturating_add(1);
+                new_ln = new_ln.saturating_add(1);
+            }
+        }
+    }
+
+    flush_file(&mut files, &mut current_file, &mut current_hunk);
+    let total_add: u32 = files.iter().map(|f| f.additions).sum();
+    let total_del: u32 = files.iter().map(|f| f.deletions).sum();
+    let summary = format!("{} files (+{}, -{})", files.len(), total_add, total_del);
+
+    UnifiedDiffDocument {
+        ref_id: ref_id.into(),
+        summary,
+        files,
+    }
+}
+
+fn parse_hunk_starts(header: &str) -> (u32, u32) {
+    let mut old_start = 1u32;
+    let mut new_start = 1u32;
+    for token in header.split_whitespace() {
+        if let Some(rest) = token.strip_prefix('-') {
+            if let Some(num) = rest.split(',').next().and_then(|n| n.parse::<u32>().ok()) {
+                old_start = num;
+            }
+        } else if let Some(rest) = token.strip_prefix('+')
+            && let Some(num) = rest.split(',').next().and_then(|n| n.parse::<u32>().ok())
+        {
+            new_start = num;
+        }
+    }
+    (old_start, new_start)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanSection {
+    pub index: usize,
+    pub heading: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkdownPlanDocument {
+    pub ref_id: String,
+    pub title: String,
+    pub markdown: String,
+    pub sections: Vec<PlanSection>,
+}
+
+/// Splits a Markdown implementation plan into reviewable heading sections.
+pub fn parse_markdown_plan(
+    ref_id: impl Into<String>,
+    fallback_title: impl Into<String>,
+    markdown: &str,
+) -> MarkdownPlanDocument {
+    let mut title = fallback_title.into();
+    let mut sections = Vec::new();
+    let mut cur_heading = String::new();
+    let mut cur_body = Vec::new();
+
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if let Some(h1) = trimmed.strip_prefix("# ") {
+            title = h1.trim().to_string();
+        } else if let Some(h2) = trimmed
+            .strip_prefix("## ")
+            .or_else(|| trimmed.strip_prefix("### "))
+        {
+            if !cur_heading.is_empty() || !cur_body.is_empty() {
+                sections.push(PlanSection {
+                    index: sections.len(),
+                    heading: if cur_heading.is_empty() {
+                        "Overview".to_string()
+                    } else {
+                        std::mem::take(&mut cur_heading)
+                    },
+                    body: cur_body.join("\n").trim().to_string(),
+                });
+                cur_body.clear();
+            }
+            cur_heading = h2.trim().to_string();
+        } else {
+            cur_body.push(line);
+        }
+    }
+
+    if !cur_heading.is_empty() || !cur_body.is_empty() {
+        sections.push(PlanSection {
+            index: sections.len(),
+            heading: if cur_heading.is_empty() {
+                "Overview".to_string()
+            } else {
+                cur_heading
+            },
+            body: cur_body.join("\n").trim().to_string(),
+        });
+    }
+
+    MarkdownPlanDocument {
+        ref_id: ref_id.into(),
+        title,
+        markdown: markdown.to_string(),
+        sections,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_git_unified_diff_and_generates_file_line_quotes() {
+        let raw = "\
+diff --git a/src/auth.rs b/src/auth.rs
+index 1111111..2222222 100644
+--- a/src/auth.rs
++++ b/src/auth.rs
+@@ -10,3 +10,4 @@ fn verify() {
+     let ok = true;
+-    return false;
++    assert!(ok);
++    return ok;
+ }
+";
+        let doc = parse_unified_diff("diff-1", raw);
+        assert_eq!(doc.files.len(), 1);
+        assert_eq!(doc.files[0].path, "src/auth.rs");
+        assert_eq!(doc.files[0].additions, 2);
+        assert_eq!(doc.files[0].deletions, 1);
+        let added = &doc.files[0].hunks[0].lines[2];
+        assert_eq!(added.kind, DiffLineKind::Added);
+        assert_eq!(added.new_line, Some(11));
+        assert_eq!(added.quote_reference(&doc.files[0].path), "src/auth.rs:11");
+    }
+
+    #[test]
+    fn parses_markdown_plan_sections() {
+        let md = "# Phase 5 Plan\n## Crypto\nUse ML-KEM-768.\n## Rollout\nShip canary.\n";
+        let plan = parse_markdown_plan("plan-1", "Fallback", md);
+        assert_eq!(plan.title, "Phase 5 Plan");
+        assert_eq!(plan.sections.len(), 2);
+        assert_eq!(plan.sections[0].heading, "Crypto");
+        assert_eq!(plan.sections[1].heading, "Rollout");
+    }
+}
