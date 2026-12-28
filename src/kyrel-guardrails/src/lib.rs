@@ -135,6 +135,38 @@ fn command_index(tokens: &[&str]) -> Option<usize> {
     Some(i)
 }
 
+// The analyzer lowercases commands, so -C and -c both consume one value.
+fn git_subcommand<'a>(mut args: &'a [&str]) -> Option<&'a [&'a str]> {
+    while let Some((&option, rest)) = args.split_first() {
+        if !option.starts_with('-') {
+            break;
+        }
+        args = match option {
+            "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env" => rest.get(1..)?,
+            "-p"
+            | "--paginate"
+            | "--no-pager"
+            | "--bare"
+            | "--no-optional-locks"
+            | "--no-replace-objects"
+            | "--literal-pathspecs"
+            | "--glob-pathspecs"
+            | "--noglob-pathspecs"
+            | "--icase-pathspecs" => rest,
+            _ if option.starts_with("-c")
+                || option.starts_with("--git-dir=")
+                || option.starts_with("--work-tree=")
+                || option.starts_with("--namespace=")
+                || option.starts_with("--config-env=") =>
+            {
+                rest
+            }
+            _ => return None,
+        };
+    }
+    Some(args)
+}
+
 /// Deterministically evaluates a shell command before sending it to a remote PTY.
 pub fn analyze_command(command: &str, host: &HostSafetyProfile) -> CommandEvaluation {
     let trimmed = command.trim();
@@ -304,10 +336,21 @@ pub fn analyze_command(command: &str, host: &HostSafetyProfile) -> CommandEvalua
                 }
             }
             "git" => {
+                let Some(args) = git_subcommand(args) else {
+                    matched.push(MatchedRule {
+                        rule_id: "git.ambiguous_options",
+                        risk: RiskLevel::Destructive,
+                        reason: "Review unsupported Git options in the app",
+                    });
+                    continue;
+                };
                 if args.first() == Some(&"push")
-                    && args
-                        .iter()
-                        .any(|a| matches!(*a, "-f" | "--force" | "--force-with-lease"))
+                    && args.iter().any(|a| {
+                        matches!(*a, "--force" | "--force-with-lease" | "--mirror")
+                            || a.starts_with("--force-with-lease=")
+                            || a.starts_with('+')
+                            || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
+                    })
                 {
                     matched.push(MatchedRule {
                         rule_id: "git.force_push",
@@ -898,6 +941,28 @@ mod tests {
             analyze_command("ls 'two words'", &dev).risk,
             RiskLevel::Safe
         );
+    }
+
+    #[test]
+    fn git_global_options_preserve_subcommand_risk() {
+        let dev = HostSafetyProfile::development("dev");
+        for options in [
+            "-C /work/repo",
+            "-C 'my repo' -c color.ui=false",
+            "--git-dir=.git --no-pager",
+        ] {
+            for subcommand in [
+                "push --force",
+                "push --force-with-lease=main",
+                "push -f",
+                "reset --hard",
+                "status",
+            ] {
+                let bare = analyze_command(&format!("git {subcommand}"), &dev);
+                let wrapped = analyze_command(&format!("git {options} {subcommand}"), &dev);
+                assert_eq!(wrapped.risk, bare.risk);
+            }
+        }
     }
 
     #[test]

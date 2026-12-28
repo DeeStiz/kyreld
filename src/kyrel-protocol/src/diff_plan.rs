@@ -53,6 +53,47 @@ pub struct UnifiedDiffDocument {
     pub files: Vec<DiffFile>,
 }
 
+// Git escapes non-ASCII filenames one byte at a time, not one character.
+fn quoted_path(raw: &str) -> Option<(String, &str)> {
+    let mut bytes = raw.strip_prefix('"')?.bytes();
+    let mut decoded = Vec::new();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'"' => {
+                return Some((
+                    String::from_utf8(decoded).ok()?,
+                    &raw[raw.len() - bytes.len()..],
+                ));
+            }
+            b'\\' => decoded.push(match bytes.next()? {
+                c @ (b'"' | b'\\') => c,
+                a @ b'0'..=b'3' => {
+                    let b @ b'0'..=b'7' = bytes.next()? else {
+                        return None;
+                    };
+                    let c @ b'0'..=b'7' = bytes.next()? else {
+                        return None;
+                    };
+                    (a - b'0') * 64 + (b - b'0') * 8 + (c - b'0')
+                }
+                // Keep control characters escaped in composer references.
+                _ => return None,
+            }),
+            c => decoded.push(c),
+        }
+    }
+    None
+}
+
+fn git_path(raw: &str) -> String {
+    let decoded = quoted_path(raw);
+    let name = match &decoded {
+        Some((path, "")) if !path.chars().any(crate::trust::hides_content) => path.as_str(),
+        _ => raw,
+    };
+    name.strip_prefix("b/").unwrap_or(name).to_owned()
+}
+
 /// Parses standard `git diff` / unified diff output into structured files, hunks, and line numbers.
 pub fn parse_unified_diff(ref_id: impl Into<String>, raw_diff: &str) -> UnifiedDiffDocument {
     let mut files: Vec<DiffFile> = Vec::new();
@@ -78,12 +119,18 @@ pub fn parse_unified_diff(ref_id: impl Into<String>, raw_diff: &str) -> UnifiedD
     for line in raw_diff.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             flush_file(&mut files, &mut current_file, &mut current_hunk);
-            let path = rest
-                .split_whitespace()
-                .nth(1)
-                .map(|p| p.strip_prefix("b/").unwrap_or(p))
-                .unwrap_or("unknown")
-                .to_string();
+            let destination = if rest.starts_with('"') {
+                quoted_path(rest).map(|(_, tail)| tail.trim_start())
+            } else {
+                rest.split_once(" \"b/")
+                    .map(|(old, _)| &rest[old.len() + 1..])
+                    .or_else(|| {
+                        rest.split_once(" b/")
+                            .map(|(old, _)| &rest[old.len() + 1..])
+                    })
+                    .or_else(|| rest.split_once(' ').map(|(_, new)| new))
+            };
+            let path = git_path(destination.unwrap_or("unknown"));
             current_file = Some(DiffFile {
                 path,
                 additions: 0,
@@ -93,13 +140,13 @@ pub fn parse_unified_diff(ref_id: impl Into<String>, raw_diff: &str) -> UnifiedD
         } else if current_hunk.is_none()
             && let Some(rest) = line.strip_prefix("+++ ")
         {
-            let path = rest.trim().strip_prefix("b/").unwrap_or(rest.trim());
+            let path = git_path(rest.split('\t').next().unwrap_or(rest));
             if path != "/dev/null" {
                 if let Some(ref mut f) = current_file {
-                    f.path = path.to_string();
+                    f.path = path;
                 } else {
                     current_file = Some(DiffFile {
-                        path: path.to_string(),
+                        path,
                         additions: 0,
                         deletions: 0,
                         hunks: Vec::new(),
@@ -263,6 +310,22 @@ pub fn parse_markdown_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_quoted_paths_decode_before_building_references() {
+        let headers = r#"diff --git "a/caf\303\251 file.txt" "b/caf\303\251 file.txt""#;
+        let doc = parse_unified_diff("fallback", headers);
+        assert_eq!(doc.files[0].path, "café file.txt");
+        let raw = "--- /dev/null\n+++ \"b/caf\\303\\251 file.txt\"\t\n@@ -0,0 +1 @@\n+hi";
+        let doc = parse_unified_diff("added", raw);
+        let file = &doc.files[0];
+        assert_eq!(
+            file.hunks[0].lines[0].quote_reference(&file.path),
+            "café file.txt:1"
+        );
+        assert_eq!(git_path(r#""b/a\"b\\c""#), "a\"b\\c");
+        assert_eq!(git_path(r#""b/\377""#), r#""b/\377""#);
+    }
 
     #[test]
     fn header_like_changes_stay_in_their_hunk() {
