@@ -152,6 +152,8 @@ dependencies = [
 name = "kyreld"
 version = "1.0.5"
 dependencies = [
+ "aws-lc-rs",
+ "base64ct",
  "kyrel-guardrails",
  "kyrel-protocol",
  "rustls",

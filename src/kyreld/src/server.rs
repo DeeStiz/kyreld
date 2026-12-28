@@ -7,6 +7,7 @@
 //!   with `Ed25519` sender signatures, rotating `routing_token`, monotonic replay guard, and
 //!   single-use signed phone responses (`SingleUseApprovalLedger`).
 
+use crate::devices::{self, Delivery, Handoff, Registry};
 use crate::pairing::{PersistedPairingState, save_pairing_state};
 use crate::relay::PushRelayClient;
 use kyrel_protocol::{
@@ -21,6 +22,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -64,6 +66,9 @@ impl RpcResponse {
     }
 }
 
+#[cfg(test)]
+mod device_tests;
+
 /// Runtime state of a running `kyreld` companion daemon.
 pub struct DaemonState {
     pub host_label: String,
@@ -71,10 +76,11 @@ pub struct DaemonState {
     pub relay: PushRelayKind,
     pub relay_url: String,
     pub host_keypair: HybridKeypairBundle,
-    pub paired_phone: Option<HybridPublicBundle>,
+    pub devices: Registry,
+    enrollment: Option<Instant>,
+    handoff: Option<Handoff>,
     pub outbound_seq: u64,
     pub next_request: u64,
-    pub inbound_replay_guard: ReplayAndExpiryGuard,
     pub approvals: SingleUseApprovalLedger,
     pub diffs: BTreeMap<String, UnifiedDiffDocument>,
     pub plans: BTreeMap<String, MarkdownPlanDocument>,
@@ -98,10 +104,11 @@ impl DaemonState {
             relay,
             relay_url: String::new(),
             host_keypair,
-            paired_phone: None,
+            devices: Default::default(),
+            enrollment: None,
+            handoff: None,
             outbound_seq: 0,
             next_request: 0,
-            inbound_replay_guard: ReplayAndExpiryGuard::default(),
             approvals: SingleUseApprovalLedger::default(),
             diffs: BTreeMap::new(),
             plans: BTreeMap::new(),
@@ -123,10 +130,11 @@ impl DaemonState {
             relay: persisted.relay,
             relay_url: persisted.relay_url,
             host_keypair: persisted.host_keypair,
-            paired_phone: persisted.paired_phone,
+            devices: persisted.devices,
+            enrollment: None,
+            handoff: None,
             outbound_seq: 0,
             next_request: 0,
-            inbound_replay_guard: ReplayAndExpiryGuard::default(),
             approvals: SingleUseApprovalLedger::default(),
             diffs: BTreeMap::new(),
             plans: BTreeMap::new(),
@@ -144,28 +152,224 @@ impl DaemonState {
     }
 
     pub fn pair_phone(&mut self, phone_public: HybridPublicBundle) -> Result<(), String> {
+        let id = devices::fingerprint(&phone_public)?;
+        if let Some(existing) = self.devices.members.get(&id) {
+            return if existing.bundle == phone_public {
+                Ok(())
+            } else {
+                Err("device public keys changed. Revoke the old registration first".into())
+            };
+        }
+        if self.devices.enrolled
+            && !self
+                .enrollment
+                .is_some_and(|deadline| Instant::now() < deadline)
+        {
+            return Err(
+                "new device registration is closed. Run kyreld devices add on the host".into(),
+            );
+        }
+        if phone_public.ed25519_pk_b64 == self.host_keypair.ed25519_pk_b64
+            || phone_public.routing_token == self.host_keypair.routing_token
+            || phone_public.mlkem768_ek_b64 == self.host_keypair.mlkem768_ek_b64
+            || phone_public.x25519_pk_b64 == self.host_keypair.x25519_pk_b64
+        {
+            return Err("a device must use an independent identity".into());
+        }
+        // Validate that the supplied public material really can receive an envelope before
+        // admitting the device to any fanout. No test payload leaves this process.
+        seal_signed_envelope(
+            b"registration",
+            &phone_public,
+            &self.host_keypair,
+            1,
+            now_epoch_ms(),
+            1,
+            self.relay,
+        )?;
+        let mut candidate = self.devices.clone();
+        candidate.insert(phone_public, now_epoch_ms())?;
+        self.commit_devices(candidate)?;
+        self.enrollment = None;
+        Ok(())
+    }
+
+    fn commit_devices(&mut self, candidate: Registry) -> Result<(), String> {
+        candidate.validate()?;
         if let Some(ref dir) = self.state_dir {
-            let payload = kyrel_protocol::PairingUriPayload::from_host_bundle(
-                &self.host_label,
-                &self.host_keypair.public_bundle(),
-                self.relay,
-                &self.relay_url,
-            )?;
+            let payload = self.pairing_payload()?;
             let persisted = PersistedPairingState {
                 version: kyrel_protocol::PairingUriPayload::VERSION,
                 host_label: self.host_label.clone(),
                 relay: self.relay,
                 relay_url: self.relay_url.clone(),
                 host_keypair: self.host_keypair.clone(),
-                paired_phone: Some(phone_public.clone()),
+                paired_phone: None,
+                devices: candidate.clone(),
                 sas_code: payload.sas_code.clone(),
                 pair_uri: payload.to_uri(),
                 updated_at_epoch_ms: now_epoch_ms(),
             };
             save_pairing_state(dir, &persisted)?;
         }
-        self.paired_phone = Some(phone_public);
+        self.devices = candidate;
         Ok(())
+    }
+
+    fn pairing_payload(&self) -> Result<kyrel_protocol::PairingUriPayload, String> {
+        kyrel_protocol::PairingUriPayload::from_host_bundle(
+            &self.host_label,
+            &self.host_keypair.public_bundle(),
+            self.relay,
+            &self.relay_url,
+        )
+    }
+
+    fn list_devices(&self) -> Value {
+        let devices: Vec<_> = self
+            .devices
+            .members
+            .iter()
+            .map(|(id, device)| {
+                json!({
+                    "id": id,
+                    "label": device.bundle.key_id,
+                    "registered_at": device.added_ms,
+                    "receiving": self.devices.selected(id)
+                })
+            })
+            .collect();
+        json!({
+            "devices": devices,
+            "delivery": self.devices.delivery,
+            "registration_open": !self.devices.enrolled
+                || self.enrollment.is_some_and(|until| Instant::now() < until)
+        })
+    }
+
+    /// Owner control over the same private, SSH-forwardable socket as initial enrollment.
+    /// Device IDs are selectors, never credentials. Time limits always use the daemon's clock.
+    fn manage_devices(
+        &mut self,
+        method: &str,
+        params: &Value,
+        pushes: &mut Vec<SignedHybridEnvelope>,
+    ) -> Result<Value, String> {
+        let id = params["id"].as_str().unwrap_or_default();
+        if self
+            .handoff
+            .as_ref()
+            .is_some_and(|h| Instant::now() >= h.deadline)
+        {
+            self.handoff = None;
+        }
+        match method {
+            "devices.list" => return Ok(self.list_devices()),
+            "devices.add" => {
+                if self.devices.members.len() >= devices::MAX_DEVICES {
+                    return Err("device limit reached".into());
+                }
+                let payload = self.pairing_payload()?;
+                self.enrollment = Some(Instant::now() + devices::WINDOW);
+                return Ok(
+                    json!({"pair_uri":payload.to_uri(),"sas_code":payload.sas_code,"window_seconds":devices::WINDOW.as_secs()}),
+                );
+            }
+            "devices.cancel" => {
+                self.enrollment = None;
+                return Ok(self.list_devices());
+            }
+            "devices.share" => {}
+            "devices.handoff" | "devices.revoke" | "devices.resume" => {
+                if !self.devices.members.contains_key(id) {
+                    return Err("unknown device fingerprint".into());
+                }
+            }
+            _ => return Err("unknown device operation".into()),
+        }
+
+        let mut candidate = self.devices.clone();
+        if method == "devices.revoke" {
+            candidate.members.remove(id);
+            // Never silently redirect approvals to the remaining devices.
+            if matches!(&candidate.delivery,Delivery::Only(active) if active==id)
+                || candidate.members.is_empty()
+            {
+                candidate.delivery = Delivery::Paused;
+            }
+            self.commit_devices(candidate)?;
+            self.enrollment = None;
+            if self.handoff.as_ref().is_some_and(|h| h.recipient == id) {
+                self.handoff = None;
+            }
+            return Ok(self.list_devices());
+        }
+        if method == "devices.resume" {
+            let transfer = self
+                .handoff
+                .as_ref()
+                .filter(|h| h.recipient == id && self.devices.selected(id))
+                .ok_or("no current tmux handoff for that device")?;
+            let session = transfer.session.clone();
+            self.handoff = None;
+            return Ok(json!({"tmux":session}));
+        }
+
+        let handoff = if method == "devices.handoff" {
+            candidate.delivery = Delivery::Only(id.to_owned());
+            match params.get("tmux") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(name)) if devices::valid_session(name) => Some(Handoff {
+                    recipient: id.to_owned(),
+                    session: name.clone(),
+                    deadline: Instant::now() + devices::WINDOW,
+                }),
+                _ => return Err("use a simple existing tmux session name".into()),
+            }
+        } else {
+            candidate.delivery = Delivery::Shared;
+            None
+        };
+
+        // Reissue unresolved requests without extending any approval deadline or changing
+        // its ID. Do all fallible work before committing the new routing policy.
+        let now = now_epoch_ms();
+        let mut pending = Vec::new();
+        for request in self.approvals.pending_requests(now) {
+            let ttl = request.expires_at_epoch_ms.saturating_sub(now);
+            if ttl != 0 {
+                pending.extend(self.seal_for(&candidate, &request, now, ttl)?);
+            }
+        }
+        self.commit_devices(candidate)?;
+        self.handoff = handoff;
+        *pushes = pending;
+        Ok(self.list_devices())
+    }
+
+    fn seal_for(
+        &mut self,
+        devices: &Registry,
+        payload: &impl Serialize,
+        now: u64,
+        ttl: u64,
+    ) -> Result<Vec<SignedHybridEnvelope>, String> {
+        let bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+        self.outbound_seq = next_outbound_seq(self.outbound_seq, now);
+        devices
+            .recipients()
+            .map(|recipient| {
+                seal_signed_envelope(
+                    &bytes,
+                    recipient,
+                    &self.host_keypair,
+                    self.outbound_seq,
+                    now,
+                    ttl,
+                    self.relay,
+                )
+            })
+            .collect()
     }
 
     pub fn register_diff(
@@ -193,32 +397,22 @@ impl DaemonState {
         doc
     }
 
-    /// Seals an arbitrary companion event envelope for the paired phone (if paired).
+    /// One independently sealed copy for each selected device.
     pub fn seal_companion_event(
         &mut self,
         event: &CompanionEvent,
         now_epoch_ms: u64,
-    ) -> Result<Option<SignedHybridEnvelope>, String> {
-        let Some(ref phone) = self.paired_phone else {
-            return Ok(None);
-        };
-        self.outbound_seq = next_outbound_seq(self.outbound_seq, now_epoch_ms);
-        let plaintext = serde_json::to_vec(event)
-            .map_err(|e| format!("failed to serialize companion event: {e}"))?;
-        let env = seal_signed_envelope(
-            &plaintext,
-            phone,
-            &self.host_keypair,
-            self.outbound_seq,
+    ) -> Result<Vec<SignedHybridEnvelope>, String> {
+        self.seal_for(
+            &self.devices.clone(),
+            event,
             now_epoch_ms,
             DEFAULT_APPROVAL_TTL_MS,
-            self.relay,
-        )?;
-        Ok(Some(env))
+        )
     }
 
     /// Emits a new approval request, registers it in the single-use ledger, and seals an E2EE
-    /// push envelope for the paired phone (if paired).
+    /// push envelope for each selected device.
     #[allow(clippy::too_many_arguments)]
     pub fn emit_approval_request(
         &mut self,
@@ -229,7 +423,7 @@ impl DaemonState {
         command_preview: Option<String>,
         risk_level: u8,
         now_epoch_ms: u64,
-    ) -> Result<(ApprovalRequestPayload, Option<SignedHybridEnvelope>), String> {
+    ) -> Result<(ApprovalRequestPayload, Vec<SignedHybridEnvelope>), String> {
         // Both RPC entry points must preserve the review requirement even if
         // the caller omits or understates the risk.
         let minimum =
@@ -246,27 +440,15 @@ impl DaemonState {
             risk_level,
             now_epoch_ms,
         );
+        let envelopes = self.seal_for(
+            &self.devices.clone(),
+            &payload,
+            now_epoch_ms,
+            DEFAULT_APPROVAL_TTL_MS,
+        )?;
         self.approvals.register_request(payload.clone())?;
 
-        let envelope = if let Some(ref phone) = self.paired_phone {
-            self.outbound_seq = next_outbound_seq(self.outbound_seq, now_epoch_ms);
-            let plaintext = serde_json::to_vec(&payload)
-                .map_err(|e| format!("failed to serialize approval payload: {e}"))?;
-            let env = seal_signed_envelope(
-                &plaintext,
-                phone,
-                &self.host_keypair,
-                self.outbound_seq,
-                now_epoch_ms,
-                DEFAULT_APPROVAL_TTL_MS,
-                self.relay,
-            )?;
-            Some(env)
-        } else {
-            None
-        };
-
-        Ok((payload, envelope))
+        Ok((payload, envelopes))
     }
 
     /// Verifies and applies a phone-signed E2EE approval response envelope.
@@ -275,22 +457,47 @@ impl DaemonState {
         envelope: &SignedHybridEnvelope,
         now_epoch_ms: u64,
     ) -> Result<ApprovalDecisionPayload, String> {
-        let phone = self
-            .paired_phone
-            .as_ref()
-            .ok_or_else(|| "no paired phone identity registered on kyreld".to_string())?;
-        let plaintext = open_and_verify_envelope(
-            envelope,
-            &self.host_keypair,
-            &phone.ed25519_pk_b64,
-            now_epoch_ms,
-            &mut self.inbound_replay_guard,
-        )
-        .map_err(|e| e.to_string())?;
-        let decision: ApprovalDecisionPayload = serde_json::from_slice(&plaintext)
-            .map_err(|e| format!("invalid signed approval decision payload: {e}"))?;
-        self.approvals
-            .apply_verified_decision(decision, now_epoch_ms)
+        if envelope.key_id != self.host_keypair.key_id
+            || envelope.routing_token != self.host_keypair.routing_token
+        {
+            return Err("decision is addressed to a different host".into());
+        }
+        // Existing v2 envelopes identify the recipient, not the signer. Check only the
+        // bounded roster. Each signature has its own durable sequence watermark.
+        for (id, device) in &self.devices.members {
+            let mut replay = ReplayAndExpiryGuard::with_watermark(
+                &self.host_keypair.key_id,
+                device.last_received,
+            );
+            let plaintext = match open_and_verify_envelope(
+                envelope,
+                &self.host_keypair,
+                &device.bundle.ed25519_pk_b64,
+                now_epoch_ms,
+                &mut replay,
+            ) {
+                Err(kyrel_protocol::EnvelopeError::InvalidSignature) => continue,
+                Err(error) => return Err(error.to_string()),
+                Ok(data) => data,
+            };
+            let authorized = self.devices.selected(id);
+            let mut candidate = self.devices.clone();
+            candidate
+                .members
+                .get_mut(id)
+                .expect("verified current member")
+                .last_received = replay.last_seq(&self.host_keypair.key_id);
+            self.commit_devices(candidate)?;
+            if !authorized {
+                return Err("approval was handed off to another device".into());
+            }
+            let decision: ApprovalDecisionPayload = serde_json::from_slice(&plaintext)
+                .map_err(|_| "invalid signed approval decision payload")?;
+            return self
+                .approvals
+                .apply_verified_decision(decision, now_epoch_ms);
+        }
+        Err("decision signature does not match a registered device".into())
     }
 }
 
@@ -353,11 +560,17 @@ pub async fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, req: RpcRequest) -> R
         };
     }
 
-    let mut relay_dispatch_task: Option<(Arc<PushRelayClient>, SignedHybridEnvelope)> = None;
+    let mut pushes = Vec::new();
     let response = {
         let mut guard = state.lock().await;
 
         match req.method.as_str() {
+            method if method.starts_with("devices.") => {
+                match guard.manage_devices(method, &req.params, &mut pushes) {
+                    Ok(data) => RpcResponse::ok(req.id.clone(), data),
+                    Err(error) => RpcResponse::err(req.id.clone(), error),
+                }
+            }
             "daemon.info" => RpcResponse::ok(
                 req.id.clone(),
                 json!({
@@ -367,7 +580,8 @@ pub async fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, req: RpcRequest) -> R
                     "relay": guard.relay.as_str(),
                     "relay_url": guard.relay_url,
                     "host_public_bundle": guard.host_keypair.public_bundle(),
-                    "paired": guard.paired_phone.is_some(),
+                    "paired": !guard.devices.members.is_empty(),
+                    "device_count":guard.devices.members.len(),
                     "pending_approvals": guard.approvals.pending_requests(now).len(),
                     "latest_diff_id": guard.latest_diff_id,
                     "latest_plan_id": guard.latest_plan_id,
@@ -528,17 +742,13 @@ pub async fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, req: RpcRequest) -> R
                     risk_level,
                     now,
                 ) {
-                    Ok((payload, envelope)) => {
-                        if let (Some(client), Some(env)) =
-                            (guard.relay_client.clone(), envelope.clone())
-                        {
-                            relay_dispatch_task = Some((client, env));
-                        }
+                    Ok((payload, envelopes)) => {
+                        pushes = envelopes;
                         RpcResponse::ok(
                             req.id.clone(),
                             json!({
                                 "request": payload,
-                                "envelope": envelope,
+                                "envelope": pushes.first(),
                             }),
                         )
                     }
@@ -600,18 +810,14 @@ pub async fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, req: RpcRequest) -> R
                             risk_level,
                             now,
                         ) {
-                            Ok((payload, envelope)) => {
-                                if let (Some(client), Some(env)) =
-                                    (guard.relay_client.clone(), envelope.clone())
-                                {
-                                    relay_dispatch_task = Some((client, env));
-                                }
+                            Ok((payload, envelopes)) => {
+                                pushes = envelopes;
                                 RpcResponse::ok(
                                     req.id.clone(),
                                     json!({
                                         "event": event,
                                         "request": payload,
-                                        "envelope": envelope,
+                                        "envelope": pushes.first(),
                                     }),
                                 )
                             }
@@ -634,15 +840,11 @@ pub async fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, req: RpcRequest) -> R
                             ref_id,
                         };
                         match guard.seal_companion_event(&companion_event, now) {
-                            Ok(envelope) => {
-                                if let (Some(client), Some(env)) =
-                                    (guard.relay_client.clone(), envelope.clone())
-                                {
-                                    relay_dispatch_task = Some((client, env));
-                                }
+                            Ok(envelopes) => {
+                                pushes = envelopes;
                                 RpcResponse::ok(
                                     req.id.clone(),
-                                    json!({ "event": companion_event, "envelope": envelope }),
+                                    json!({ "event": companion_event, "envelope": pushes.first() }),
                                 )
                             }
                             Err(err) => RpcResponse::err(req.id.clone(), err),
@@ -663,15 +865,11 @@ pub async fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, req: RpcRequest) -> R
                             markdown_ref_id: ref_id,
                         };
                         match guard.seal_companion_event(&companion_event, now) {
-                            Ok(envelope) => {
-                                if let (Some(client), Some(env)) =
-                                    (guard.relay_client.clone(), envelope.clone())
-                                {
-                                    relay_dispatch_task = Some((client, env));
-                                }
+                            Ok(envelopes) => {
+                                pushes = envelopes;
                                 RpcResponse::ok(
                                     req.id.clone(),
-                                    json!({ "event": companion_event, "envelope": envelope }),
+                                    json!({ "event": companion_event, "envelope": pushes.first() }),
                                 )
                             }
                             Err(err) => RpcResponse::err(req.id.clone(), err),
@@ -685,15 +883,11 @@ pub async fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, req: RpcRequest) -> R
                             detail,
                         };
                         match guard.seal_companion_event(&companion_event, now) {
-                            Ok(envelope) => {
-                                if let (Some(client), Some(env)) =
-                                    (guard.relay_client.clone(), envelope.clone())
-                                {
-                                    relay_dispatch_task = Some((client, env));
-                                }
+                            Ok(envelopes) => {
+                                pushes = envelopes;
                                 RpcResponse::ok(
                                     req.id.clone(),
-                                    json!({ "event": companion_event, "envelope": envelope }),
+                                    json!({ "event": companion_event, "envelope": pushes.first() }),
                                 )
                             }
                             Err(err) => RpcResponse::err(req.id.clone(), err),
@@ -767,12 +961,39 @@ pub async fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, req: RpcRequest) -> R
 
     // Answer before the relay does. A slow relay must not hold up a request that a phone connected
     // over SSH can already review.
-    if let Some((client, env)) = relay_dispatch_task {
-        tokio::spawn(async move {
-            if let Err(err) = client.dispatch_envelope(&env).await {
-                eprintln!("kyreld: push relay delivery failed: {err}");
-            }
-        });
+    if !pushes.is_empty()
+        && let Some(client) = state.lock().await.relay_client.clone()
+    {
+        // Preserve order for a device when re-delivering pending requests. A slow or broken
+        // mailbox does not hold up another recipient or the private socket response.
+        let mut queues: BTreeMap<String, Vec<SignedHybridEnvelope>> = BTreeMap::new();
+        for env in pushes {
+            queues
+                .entry(env.routing_token.clone())
+                .or_default()
+                .push(env);
+        }
+        for (token, queue) in queues {
+            let client = client.clone();
+            let state = Arc::downgrade(state);
+            tokio::spawn(async move {
+                for envelope in queue {
+                    let Some(live) = state.upgrade() else { break };
+                    if !live
+                        .lock()
+                        .await
+                        .devices
+                        .recipients()
+                        .any(|d| d.routing_token == token)
+                    {
+                        break;
+                    }
+                    if client.dispatch_envelope(&envelope).await.is_err() {
+                        eprintln!("kyreld: relay delivery failed for one device");
+                    }
+                }
+            });
+        }
     }
 
     response
@@ -949,6 +1170,11 @@ async fn failed_registration_preserves_the_previous_phone() {
         .unwrap()
         .public_bundle();
     assert!(register(&first).await.ok);
+    state
+        .lock()
+        .await
+        .manage_devices("devices.add", &json!({}), &mut vec![])
+        .unwrap();
 
     // Block creation of the staging file, even when tests run as root.
     let blocker = dir.join(format!(".pairing-{}.tmp", std::process::id()));
@@ -961,17 +1187,13 @@ async fn failed_registration_preserves_the_previous_phone() {
             .unwrap()
             .contains("create private pairing file")
     );
-    assert_eq!(state.lock().await.paired_phone.as_ref(), Some(&first));
-    assert_eq!(
-        load_pairing_state(&dir).unwrap().unwrap().paired_phone,
-        Some(first)
-    );
-
+    assert_eq!(state.lock().await.devices.members.len(), 1);
+    let loaded = load_pairing_state(&dir).unwrap().unwrap();
+    assert_eq!(loaded.devices.recipients().next(), Some(&first));
     fs::remove_dir(blocker).unwrap();
     assert!(register(&second).await.ok);
-    assert_eq!(
-        load_pairing_state(&dir).unwrap().unwrap().paired_phone,
-        Some(second)
-    );
+    let loaded = load_pairing_state(&dir).unwrap().unwrap();
+    assert_eq!(loaded.devices.members.len(), 2);
+    assert!(loaded.devices.recipients().any(|d| d == &second));
     fs::remove_dir_all(dir).unwrap();
 }

@@ -13,8 +13,11 @@ pub struct PersistedPairingState {
     pub relay: PushRelayKind,
     pub relay_url: String,
     pub host_keypair: HybridKeypairBundle,
-    #[serde(default)]
+    /// Read legacy single-device state without losing the verified host identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired_phone: Option<HybridPublicBundle>,
+    #[serde(default)]
+    pub devices: crate::devices::Registry,
     pub sas_code: String,
     pub pair_uri: String,
     pub updated_at_epoch_ms: u64,
@@ -49,6 +52,7 @@ impl PersistedPairingState {
             relay_url: payload.relay_url,
             host_keypair,
             paired_phone: None,
+            devices: Default::default(),
             sas_code: payload.sas_code,
             pair_uri,
             updated_at_epoch_ms: now_epoch_ms,
@@ -136,8 +140,15 @@ pub fn load_pairing_state(state_dir: &Path) -> Result<Option<PersistedPairingSta
     }
     let raw = std::fs::read_to_string(&file_path)
         .map_err(|e| format!("failed to read '{}': {e}", file_path.display()))?;
-    let state: PersistedPairingState = serde_json::from_str(&raw)
+    let mut state: PersistedPairingState = serde_json::from_str(&raw)
         .map_err(|e| format!("failed to parse '{}': {e}", file_path.display()))?;
+    if let Some(legacy) = state.paired_phone.take() {
+        if state.devices.enrolled || !state.devices.members.is_empty() {
+            return Err("ambiguous pairing state".into());
+        }
+        state.devices.insert(legacy, state.updated_at_epoch_ms)?;
+    }
+    state.devices.validate()?;
     Ok(Some(state))
 }
 

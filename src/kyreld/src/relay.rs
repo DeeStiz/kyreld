@@ -720,6 +720,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fanout_and_handoff_use_independent_mailboxes_and_preserve_deadlines() {
+        use crate::server::{RpcRequest, dispatch_rpc};
+
+        async fn receive(
+            capture: &Mutex<MockRelayCapture>,
+            count: usize,
+        ) -> Vec<SignedHybridEnvelope> {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    let locked = capture.lock().await;
+                    let messages = &locked.dispatched_requests;
+                    if messages.len() >= count {
+                        assert_eq!(messages.len(), count);
+                        return messages
+                            .iter()
+                            .map(|(_, headers, body)| {
+                                assert!(!headers.contains("private-message"));
+                                assert!(!body.contains("private-message"));
+                                let env: SignedHybridEnvelope = serde_json::from_str(body).unwrap();
+                                assert!(headers.contains(&env.routing_token));
+                                env
+                            })
+                            .collect();
+                    }
+                    drop(locked);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("missing relay deliveries")
+        }
+
+        let capture = Arc::new(Mutex::new(MockRelayCapture::default()));
+        let (base_url, server_task) = spawn_loopback_mock_relay(Arc::clone(&capture)).await;
+        let mut daemon = DaemonState::new("host", true, PushRelayKind::Ntfy).unwrap();
+        let phone = HybridKeypairBundle::generate("kyrel-android-device").unwrap();
+        let tablet = HybridKeypairBundle::generate("kyrel-android-device").unwrap();
+        let target = crate::devices::fingerprint(&tablet.public_bundle()).unwrap();
+        daemon.pair_phone(phone.public_bundle()).unwrap();
+        let state = Arc::new(Mutex::new(daemon));
+        let rpc = |method: &str, params| {
+            dispatch_rpc(
+                &state,
+                RpcRequest {
+                    id: "multi".into(),
+                    method: method.into(),
+                    params,
+                },
+            )
+        };
+        assert!(rpc("devices.add", json!({})).await.ok);
+        let mut daemon = state.lock().await;
+        daemon.pair_phone(tablet.public_bundle()).unwrap();
+        daemon.set_relay_client(Arc::new(
+            PushRelayClient::new(RelayConfig::new(
+                PushRelayKind::Ntfy,
+                format!("{base_url}/kyrel-topic"),
+            ))
+            .unwrap(),
+        ));
+        drop(daemon);
+
+        assert!(
+            rpc("approval.emit", json!({"summary":"private-message"}))
+                .await
+                .ok
+        );
+        let first = receive(&capture, 2).await;
+        assert!(first.iter().any(|e| e.routing_token == phone.routing_token));
+        assert!(
+            first
+                .iter()
+                .any(|e| e.routing_token == tablet.routing_token)
+        );
+        assert_ne!(first[0].ciphertext_b64, first[1].ciphertext_b64);
+        assert!(rpc("devices.handoff", json!({"id":target})).await.ok);
+        let focused = receive(&capture, 3).await;
+        assert_eq!(focused[2].routing_token, tablet.routing_token);
+        assert_eq!(focused[2].expires_at_epoch_ms, first[0].expires_at_epoch_ms);
+        assert!(focused[2].seq > first[0].seq);
+        assert!(rpc("devices.revoke", json!({"id":target})).await.ok);
+        assert!(rpc("devices.share", json!({})).await.ok);
+        let shared = receive(&capture, 4).await;
+        assert_eq!(shared[3].routing_token, phone.routing_token);
+        server_task.abort();
+    }
+
+    #[tokio::test]
     async fn loopback_http_relay_delivers_zero_knowledge_envelope_and_ingests_signed_reply() {
         let capture = Arc::new(Mutex::new(MockRelayCapture::default()));
         let (base_url, server_task) = spawn_loopback_mock_relay(Arc::clone(&capture)).await;
@@ -755,7 +843,10 @@ mod tests {
             )
             .unwrap()
         };
-        let env = env.expect("paired daemon must seal envelope");
+        let env = env
+            .into_iter()
+            .next()
+            .expect("paired daemon must seal envelope");
 
         // Dispatch via loopback HTTP ntfy relay.
         let dispatch_res = relay_client.dispatch_envelope(&env).await.unwrap();
