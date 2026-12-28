@@ -360,31 +360,8 @@ pub fn analyze_command(command: &str, host: &HostSafetyProfile) -> CommandEvalua
     }
 }
 
-fn split_shell_segments(input: &str) -> Vec<&str> {
-    let mut segments = Vec::new();
-    let bytes = input.as_bytes();
-    let mut start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        let sep = match bytes[i] {
-            b';' | b'\n' => Some(1),
-            b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => Some(2),
-            b'|' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => Some(2),
-            b'|' => Some(1),
-            _ => None,
-        };
-        if let Some(len) = sep {
-            segments.push(&input[start..i]);
-            i += len;
-            start = i;
-        } else {
-            i += 1;
-        }
-    }
-    if start <= input.len() {
-        segments.push(&input[start..]);
-    }
-    segments
+fn split_shell_segments(input: &str) -> impl Iterator<Item = &str> {
+    input.split([';', '\n', '&', '|']).filter(|s| !s.is_empty())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -625,36 +602,32 @@ fn redact_env_assignments<F: FnMut(SecretKind)>(line: &str, record: &mut F) -> S
         "GH_TOKEN",
     ];
 
-    let trimmed = line.trim_start();
-    let leading_ws = line.len() - trimmed.len();
-    let without_export = trimmed.strip_prefix("export ").unwrap_or(trimmed);
-    let prefix_len = leading_ws + (trimmed.len() - without_export.len());
+    for (eq, _) in line.match_indices('=') {
+        let key = line[..eq]
+            .trim_end()
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        let sensitive = SENSITIVE_KEYS.iter().any(|suffix| {
+            key.strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('_'))
+        }) || key.ends_with("_TOKEN")
+            || key.ends_with("_SECRET");
+        if !sensitive {
+            continue;
+        }
 
-    let Some(eq_pos) = without_export.find('=') else {
-        return line.to_string();
-    };
-    let key = without_export[..eq_pos].trim();
-    let upper_key = key.to_ascii_uppercase();
-    let is_sensitive = SENSITIVE_KEYS
-        .iter()
-        .any(|k| upper_key == *k || upper_key.ends_with(&format!("_{k}")))
-        || upper_key.ends_with("_TOKEN")
-        || upper_key.ends_with("_SECRET");
-
-    if !is_sensitive {
-        return line.to_string();
+        let value = line[eq + 1..].trim();
+        if matches!(value, "" | "\"\"" | "''" | "[REDACTED:ENV_SECRET]") {
+            continue;
+        }
+        // Values may contain spaces, quotes or shell expansions. Keep the
+        // existing conservative policy of masking through the end of the line.
+        record(SecretKind::EnvSecretAssignment);
+        return format!("{}[REDACTED:ENV_SECRET]", &line[..=eq]);
     }
-
-    let val = without_export[eq_pos + 1..].trim();
-    if val.is_empty() || val.starts_with("[REDACTED:") || val == "\"\"" || val == "''" {
-        return line.to_string();
-    }
-
-    record(SecretKind::EnvSecretAssignment);
-    let mut out = String::with_capacity(line.len());
-    out.push_str(&line[..prefix_len + eq_pos + 1]);
-    out.push_str("[REDACTED:ENV_SECRET]");
-    out
+    line.to_owned()
 }
 
 fn redact_inline_tokens<F: FnMut(SecretKind)>(line: &str, record: &mut F) -> String {
@@ -955,6 +928,25 @@ normal_line=hello world
             redact_secrets("DEPLOY_TOKEN=hunter2").redacted,
             "DEPLOY_TOKEN=[REDACTED:ENV_SECRET]"
         );
+    }
+
+    #[test]
+    fn inline_assignments_are_redacted_after_commands_and_other_assignments() {
+        for prefix in [
+            "env AWS_SECRET_ACCESS_KEY=",
+            "echo ok; export AWS_SECRET_ACCESS_KEY=",
+            "é MODE=dev env SERVICE_API_KEY=",
+            "command --password =",
+            "cmd;client_secret=",
+        ] {
+            let text = format!("{prefix}'sensitive value' aws s3 ls\nnext");
+            assert_eq!(
+                redact_secrets(&text).redacted,
+                format!("{prefix}[REDACTED:ENV_SECRET]\nnext")
+            );
+        }
+        let safe = "env MODE=test NOTPASSWORD=public run";
+        assert_eq!(redact_secrets(safe).redacted, safe);
     }
 
     #[test]

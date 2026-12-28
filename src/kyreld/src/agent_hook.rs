@@ -541,6 +541,10 @@ mod tests {
         };
         assert_eq!(risk("Bash", json!({ "command": "ls" })), 0);
         assert!(risk("Bash", json!({ "command": "rm -rf /" })) >= 2);
+        for separator in [" & ", "&", " && ", " || ", " | ", ";"] {
+            let command = format!("true{separator}/bin/rm -rf /tmp/project");
+            assert!(risk("Bash", json!({ "command": command })) >= 2);
+        }
         assert_eq!(risk("Edit", json!({ "file_path": "a" })), 2);
     }
 
