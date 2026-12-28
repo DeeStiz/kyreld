@@ -18,6 +18,8 @@ ssh-keygen -Y verify -f allowed_signers -I kyreld -n kyreld-release \
 
 After verification, enter the extracted directory and follow [installation, pairing and hook setup](INSTALL.md). Remote notification delivery needs a separately configured relay. The SSH connection works without one.
 
+The current source also supports [multiple devices and tmux handoff](INSTALL.md#pair-another-device-or-hand-off-a-session). Use `kyreld --help` to check whether an installed binary supports the `devices` commands.
+
 ## Build from source
 
 Use stable Rust 1.89 or later, a C compiler, CMake and a platform SDK. Run from this repository's root.

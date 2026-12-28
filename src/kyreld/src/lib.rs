@@ -3,6 +3,7 @@
 
 pub mod agent_hook;
 pub mod chat;
+pub mod devices;
 pub mod pairing;
 pub mod qr;
 pub mod relay;

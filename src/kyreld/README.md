@@ -15,7 +15,7 @@ Pair a phone and keep `kyreld serve` running, then merge this into `~/.claude/se
 
 Claude Code shows its own prompt while the hook waits, and the first answer wins. Claude Code 2.1.358 leaves the hook running after a local answer, so the `permission-settled` hooks withdraw the request from the phone.
 
-- Only a decision signed by the paired phone produces output. A missing daemon, unpaired phone, timeout (`--wait`, 540 seconds by default), withdrawn request or error leaves the local prompt in charge.
+- Only a decision signed by a currently authorized device produces output. The first accepted answer settles the request. See [device registration and handoff](../../INSTALL.md#pair-another-device-or-hand-off-a-session). A missing daemon, unpaired phone, timeout (`--wait`, 540 seconds by default), withdrawn request or error leaves the local prompt in charge.
 - The phone receives the whole Bash command or tool input. Requests over 4 KiB, or with control, zero-width or bidirectional characters, stay on the host. So do questions and plan reviews.
 - The risk level comes from the [command analyzer](../kyrel-guardrails/src/lib.rs). Destructive commands, every tool other than Bash and all requests on a `--production` host need an unlocked, in-app decision.
 - The hook checks that the socket belongs to the user who owns the state directory. It cannot protect against other programs running as that user, including the agent itself.

@@ -8,6 +8,8 @@
 //!   envelopes (`mlkem768x25519` + `chacha20-poly1305` + `ed25519`) with rotating routing tokens,
 //!   monotonic sequence replay protection, expiry, and single-use signed responses.
 
+mod device_cli;
+
 use kyrel_protocol::{
     AgentProvider, AgentState, CompanionEvent, DEFAULT_APPROVAL_TTL_MS, HybridKeypairBundle,
     PushRelayKind, SignedHybridEnvelope, seal_signed_envelope,
@@ -28,6 +30,7 @@ use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    Devices(device_cli::Devices),
     Serve {
         socket_path: String,
         host_label: String,
@@ -45,6 +48,7 @@ pub enum Command {
         relay_url: String,
         state_dir: Option<PathBuf>,
         json_output: bool,
+        rotate: bool,
     },
     Hook {
         provider: AgentProvider,
@@ -128,6 +132,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "status" => Ok(Command::Status),
+        "devices" => device_cli::Devices::parse(&args[1..]).map(Command::Devices),
         "serve" => {
             let mut socket_path = DEFAULT_SOCKET.to_string();
             let mut host_label = "localhost".to_string();
@@ -219,6 +224,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
             let mut relay_url = String::new();
             let mut state_dir = None;
             let mut json_output = false;
+            let mut rotate = false;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -252,6 +258,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
                         ));
                     }
                     "--json" => json_output = true,
+                    "--rotate" => rotate = true,
                     other => return Err(format!("unknown pair flag: {other}")),
                 }
                 i += 1;
@@ -262,6 +269,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
                 relay_url,
                 state_dir,
                 json_output,
+                rotate,
             })
         }
         "hook"
@@ -355,6 +363,45 @@ fn parse_relay(raw: &str) -> Result<PushRelayKind, String> {
     PushRelayKind::parse(raw)
 }
 
+fn hook_event(
+    provider: AgentProvider,
+    event: &str,
+    session_id: &str,
+    detail: Option<String>,
+) -> Result<CompanionEvent, String> {
+    let companion_event = match event.to_ascii_lowercase().as_str() {
+        "approval" | "blocked" => CompanionEvent::ApprovalRequested {
+            request_id: format!("req-{session_id}"),
+            provider,
+            summary: detail
+                .clone()
+                .unwrap_or_else(|| "Agent awaiting user approval".to_string()),
+            command_preview: detail,
+        },
+        "diff" => CompanionEvent::DiffAvailable {
+            session_id: session_id.to_string(),
+            provider,
+            files_changed: 1,
+            ref_id: format!("diff-{session_id}"),
+        },
+        "plan" => CompanionEvent::PlanUpdated {
+            session_id: session_id.to_string(),
+            provider,
+            title: detail.unwrap_or_else(|| "Implementation plan updated".to_string()),
+            markdown_ref_id: format!("plan-{session_id}"),
+        },
+        "done" | "working" | "error" | "idle" => CompanionEvent::AgentStatusChanged {
+            session_id: session_id.to_string(),
+            provider,
+            state: AgentState::parse(event).unwrap_or(AgentState::Idle),
+            detail,
+        },
+        other => return Err(format!("unsupported hook event '{other}'")),
+    };
+
+    Ok(companion_event)
+}
+
 /// Normalizes a coding-agent hook event into a protocol `CompanionEvent` and seals a
 /// real `ML-KEM-768` + `X25519` + `ChaCha20-Poly1305` + `Ed25519` signed envelope.
 pub fn build_hook_envelope(
@@ -364,36 +411,7 @@ pub fn build_hook_envelope(
     detail: Option<String>,
     relay: PushRelayKind,
 ) -> Result<(CompanionEvent, SignedHybridEnvelope), String> {
-    let companion_event = match event.to_ascii_lowercase().as_str() {
-        "approval" | "blocked" => CompanionEvent::ApprovalRequested {
-            request_id: format!("req-{session_id}"),
-            provider: provider.clone(),
-            summary: detail
-                .clone()
-                .unwrap_or_else(|| "Agent awaiting user approval".to_string()),
-            command_preview: detail,
-        },
-        "diff" => CompanionEvent::DiffAvailable {
-            session_id: session_id.to_string(),
-            provider: provider.clone(),
-            files_changed: 1,
-            ref_id: format!("diff-{session_id}"),
-        },
-        "plan" => CompanionEvent::PlanUpdated {
-            session_id: session_id.to_string(),
-            provider: provider.clone(),
-            title: detail.unwrap_or_else(|| "Implementation plan updated".to_string()),
-            markdown_ref_id: format!("plan-{session_id}"),
-        },
-        "done" | "working" | "error" | "idle" => CompanionEvent::AgentStatusChanged {
-            session_id: session_id.to_string(),
-            provider: provider.clone(),
-            state: AgentState::parse(event).unwrap_or(AgentState::Idle),
-            detail,
-        },
-        other => return Err(format!("unsupported hook event '{other}'")),
-    };
-
+    let companion_event = hook_event(provider, event, session_id, detail)?;
     let host_kp = HybridKeypairBundle::generate("kyreld-host")?;
     let ephemeral_recipient = HybridKeypairBundle::generate("paired-device")?;
     let payload_bytes = serde_json::to_vec(&companion_event)
@@ -419,7 +437,10 @@ async fn execute(cmd: Command) -> Result<String, String> {
             " — Opt-in open-source (MIT OR Apache-2.0) E2EE host companion for Kyrel (kyrel.app)\n\n",
             "USAGE:\n",
             "  kyreld status\n",
-            "  kyreld pair [--host-id <id>] [--relay unifiedpush|ntfy|apns|fcm] [--relay-url <url>] [--state-dir <dir>] [--json]\n",
+            "  kyreld devices list|add|cancel|share [--socket PATH] [--state-dir DIR]\n",
+            "  kyreld devices handoff ID [--tmux NAME] [--socket PATH] [--state-dir DIR]\n",
+            "  kyreld devices resume|revoke ID [--socket PATH] [--state-dir DIR]\n",
+            "  kyreld pair [--host-id <id>] [--relay unifiedpush|ntfy|apns|fcm] [--relay-url <url>] [--state-dir <dir>] [--json] [--rotate]\n",
             "  kyreld hook <provider> <event> [--session <id>] [--detail <text>] [--relay <kind>] [--relay-url <url>] [--state-dir <dir>]\n",
             "  kyreld hook <claude-code|codex-cli> permission-request [--socket <path>] [--state-dir <dir>] [--wait <seconds>]\n",
             "  kyreld hook claude-code permission-settled [--socket <path>] [--state-dir <dir>]\n",
@@ -429,6 +450,7 @@ async fn execute(cmd: Command) -> Result<String, String> {
         )
         .to_string()),
         Command::Version => Ok(format!("kyreld {}", env!("CARGO_PKG_VERSION"))),
+        Command::Devices(options) => options.run().await,
         Command::Status => Ok(format!(
             "kyreld {} (opt-in open-source host companion, MIT OR Apache-2.0)\n\
              transport: SSH-tunneled 0600 unix socket (never exposes plaintext TCP)\n\
@@ -448,8 +470,13 @@ async fn execute(cmd: Command) -> Result<String, String> {
             relay_url,
             state_dir,
             json_output,
+            rotate,
         } => {
             let dir = state_dir.unwrap_or_else(default_state_dir);
+            let path = dir.join(PersistedPairingState::FILE_NAME);
+            if !rotate && path.try_exists().map_err(|e| e.to_string())? {
+                return Err("pairing already exists. Use kyreld devices add, or stop the daemon and run kyreld pair --rotate to replace every pairing".into());
+            }
             let persisted =
                 PersistedPairingState::create_new(&host_id, relay, &relay_url, now_epoch_ms())?;
             let saved_path = save_pairing_state(&dir, &persisted)?;
@@ -532,32 +559,41 @@ async fn execute(cmd: Command) -> Result<String, String> {
                 (Some(p), None) if !p.relay_url.is_empty() => (p.relay, Some(p.relay_url.clone())),
                 _ => (relay, None),
             };
-            let (_evt, env) = if let Some(ref p) = persisted
-                && let Some(ref phone) = p.paired_phone
-            {
-                let (companion_event, _) =
-                    build_hook_envelope(provider, &event, &session_id, detail, effective_relay)?;
-                let payload_bytes = serde_json::to_vec(&companion_event)
-                    .map_err(|e| format!("failed to encode companion event: {e}"))?;
-                let sealed = seal_signed_envelope(
-                    &payload_bytes,
-                    phone,
-                    &p.host_keypair,
-                    now_epoch_ms().max(1),
-                    now_epoch_ms(),
-                    DEFAULT_APPROVAL_TTL_MS,
-                    effective_relay,
-                )?;
-                (companion_event, sealed)
+            let envelopes = if let Some(p) = persisted.filter(|p| p.devices.enrolled) {
+                let event = hook_event(provider, &event, &session_id, detail)?;
+                let bytes = serde_json::to_vec(&event).map_err(|e| e.to_string())?;
+                let now = now_epoch_ms();
+                let copies = p.devices.recipients().map(|phone| {
+                    seal_signed_envelope(
+                        &bytes, phone, &p.host_keypair, now.max(1), now,
+                        DEFAULT_APPROVAL_TTL_MS, effective_relay,
+                    )
+                }).collect::<Result<Vec<_>, _>>()?;
+                if copies.is_empty() {
+                    return Err("no active device. Check kyreld devices list".into());
+                }
+                copies
             } else {
-                build_hook_envelope(provider, &event, &session_id, detail, effective_relay)?
+                vec![build_hook_envelope(provider, &event, &session_id, detail, effective_relay)?.1]
             };
-
             if let Some(url) = effective_url {
                 let client = PushRelayClient::new(RelayConfig::new(effective_relay, url))?;
-                let _ = client.dispatch_envelope(&env).await?;
+                let mut failed = 0;
+                for env in &envelopes {
+                    if client.dispatch_envelope(env).await.is_err() {
+                        failed += 1;
+                    }
+                }
+                if failed != 0 {
+                    return Err(format!("relay delivery failed for {failed} device(s)"));
+                }
             }
-            serde_json::to_string(&env).map_err(|e| format!("failed to serialize envelope: {e}"))
+            if envelopes.len() == 1 {
+                serde_json::to_string(&envelopes[0])
+            } else {
+                serde_json::to_string(&envelopes)
+            }
+            .map_err(|e| format!("failed to serialize envelope: {e}"))
         }
         Command::Serve {
             socket_path,
@@ -736,6 +772,7 @@ mod tests {
                 relay_url: "https://relay.kyrel.app/apns".to_string(),
                 state_dir: None,
                 json_output: false,
+                rotate: false,
             }
         );
     }
@@ -770,15 +807,24 @@ mod tests {
             std::process::id(),
             now_epoch_ms()
         ));
-        let output = execute(Command::Pair {
+        let initial = Command::Pair {
             host_id: "mac-studio".to_string(),
             relay: PushRelayKind::Ntfy,
             relay_url: "https://ntfy.sh/kyrel-demo".to_string(),
             state_dir: Some(dir.clone()),
             json_output: false,
-        })
-        .await
-        .expect("pair command should succeed");
+            rotate: false,
+        };
+        let output = execute(initial.clone())
+            .await
+            .expect("pair command should succeed");
+
+        let before = std::fs::read(dir.join(PersistedPairingState::FILE_NAME)).unwrap();
+        assert!(execute(initial).await.unwrap_err().contains("devices add"));
+        assert_eq!(
+            before,
+            std::fs::read(dir.join(PersistedPairingState::FILE_NAME)).unwrap()
+        );
 
         assert!(output.contains("SAS Code:"));
         assert!(output.contains("kyrel://pair?"));
@@ -938,6 +984,32 @@ mod tests {
                 .clone(),
         )
         .unwrap();
+
+        // The owner CLI uses the running socket and an independent device fingerprint.
+        let flags = |action| {
+            s(&[
+                "devices",
+                action,
+                "--socket",
+                sock_path.to_str().unwrap(),
+                "--state-dir",
+                ".",
+            ])
+        };
+        let listing = execute(parse_args(&flags("list")).unwrap()).await.unwrap();
+        assert!(
+            listing.contains(&kyreld::devices::fingerprint(&phone_kp.public_bundle()).unwrap())
+        );
+        assert!(!listing.contains(&phone_kp.routing_token));
+        let code = execute(parse_args(&flags("add")).unwrap()).await.unwrap();
+        assert!(code.contains("compare code") && code.contains('█'));
+        let closed = execute(parse_args(&flags("cancel")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&closed).unwrap()["registration_open"],
+            false
+        );
 
         // 2. Store & fetch structured Unified Diff and Markdown Plan.
         let raw_diff = "diff --git a/src/main.rs b/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,3 @@\n fn main() {\n+    println!(\"ok\");\n }\n";

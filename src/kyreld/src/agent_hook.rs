@@ -141,7 +141,7 @@ fn hook_output(decision: &ApprovalDecisionPayload) -> Value {
     })
 }
 
-struct DaemonClient {
+pub struct DaemonClient {
     writer: OwnedWriteHalf,
     lines: Lines<BufReader<OwnedReadHalf>>,
 }
@@ -149,7 +149,7 @@ struct DaemonClient {
 impl DaemonClient {
     /// Connects only to a daemon run by the user who owns `state_dir`. The default socket is in
     /// `/tmp`, where another local account could otherwise answer in the daemon's place.
-    async fn connect(socket: &Path, state_dir: &Path) -> Result<Self, String> {
+    pub async fn connect(socket: &Path, state_dir: &Path) -> Result<Self, String> {
         let owner = std::fs::metadata(state_dir)
             .map_err(|e| format!("cannot read '{}': {e}", state_dir.display()))?
             .uid();
@@ -172,7 +172,7 @@ impl DaemonClient {
         })
     }
 
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let request = RpcRequest {
             id: method.to_string(),
             method: method.to_string(),

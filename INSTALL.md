@@ -16,7 +16,7 @@ kyreld status
 
 ## 2. Pair your phone
 
-New pairings use a random key ID. Upgrading preserves existing IDs. If your old ID contains a host label, the relay can see that label in reply metadata. Stop the daemon and pair again to replace the old identity.
+New pairings use a random key ID. Upgrading preserves existing IDs. If your old ID contains a host label, the relay can see that label in reply metadata. To replace the host identity and remove every registration, stop the daemon and use `kyreld pair --rotate` with your original host and relay options. Ordinary `pair` refuses to overwrite an existing identity in builds with multi-device support.
 
 ```sh
 kyreld pair
@@ -36,6 +36,22 @@ mkdir -p ~/.config/systemd/user
 printf '[Service]\nExecStart=%%h/.local/bin/kyreld serve\nRestart=on-failure\n[Install]\nWantedBy=default.target\n' > ~/.config/systemd/user/kyreld.service
 systemctl --user enable --now kyreld
 ```
+
+## Pair another device or hand off a session
+
+These commands require a daemon with `kyreld devices` support. Check `kyreld --help` on the host. The original 1.0.5 release supports one phone. Stop that process before upgrading. Start the new daemon with the same private state directory to keep the host identity and original phone. Make a private backup first. Older versions cannot read the new roster safely.
+
+With the daemon running, use a terminal signed in to the account that owns it. If you chose a custom socket or state directory, pass the same `--socket PATH` and `--state-dir DIR` to each command.
+
+1. Run `kyreld devices list` to see the current fingerprints, then `kyreld devices add` to display the QR code and open registration for **one** additional device for five minutes.
+2. Scan, compare the codes and register the new key over SSH as above. Use `kyreld devices cancel` to close an unused window. The initial setup stays available until the first device registers.
+3. Run `kyreld devices list` again. Identify the new 24-character fingerprint by comparing the two lists. Several devices can have the same label. Up to eight independent devices can be paired.
+4. In shared mode each device receives a separate encrypted delivery for new requests. The first valid answer settles the request for everyone. Run `kyreld devices handoff ID` to let one device answer and receive future deliveries. Replace `ID` with its fingerprint. Pending requests keep their original deadlines. Run `kyreld devices share` to resume shared delivery.
+5. Run `kyreld devices revoke ID` to remove a device. Revoking the selected or last device pauses delivery. Use `share` or select another device after verifying the roster. A removed device can no longer answer, though copies it already received cannot be recalled.
+
+For an interactive handoff, the work must already be running in tmux under this account. Run `kyreld devices handoff ID --tmux work`. On the receiving device, sign in via SSH and run `kyreld devices resume ID` within five minutes. This attaches to the existing session named `work` once, without forcing the first client off. Reissue the handoff if the daemon restarts or attachment fails. The selected device keeps approval responsibility until you change it.
+
+The commands use your existing account permissions. The fingerprint only selects a device. It does not prove who is using the terminal. Any session with the same account access can manage the roster and use tmux. SSH credentials, biometric settings, terminal history and app state stay on their devices. Revoke a lost device’s SSH access separately.
 
 ## 3. Connect your agent
 
