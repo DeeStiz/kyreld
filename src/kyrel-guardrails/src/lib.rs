@@ -187,6 +187,16 @@ pub fn analyze_command(command: &str, host: &HostSafetyProfile) -> CommandEvalua
         };
     }
 
+    // Word splitting never executes or resolves shell expansions. Treat
+    // nested syntax conservatively even when quoting could make it literal.
+    if trimmed.contains(['$', '`', '(', ')', '<', '>', '{', '}']) {
+        matched.push(MatchedRule {
+            rule_id: "shell.dynamic_syntax",
+            risk: RiskLevel::Destructive,
+            reason: "Shell expansion, grouping or redirection requires in-app review",
+        });
+    }
+
     // Fork bomb signature
     if trimmed.contains(":(){ :|:& };:") || trimmed.contains(":(){:|:&};:") {
         matched.push(MatchedRule {

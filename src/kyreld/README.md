@@ -41,3 +41,5 @@ The rules above apply, with these differences, observed in Codex 0.180.0:
 ## Relay delivery
 
 Remote delivery needs a working relay. Without one, open the companion screen over SSH to answer.
+
+Shell substitutions, grouping, redirection and ambiguous quoting require in-app review. This conservative check also applies when those characters are quoted literally. The daemon removes expired previews every 30 seconds and retains decisions and used request IDs until ten minutes after the request expires so waiting hooks can collect the result.

@@ -241,7 +241,7 @@ impl DaemonState {
             risk_level,
             now_epoch_ms,
         );
-        self.approvals.register_request(payload.clone());
+        self.approvals.register_request(payload.clone())?;
 
         let envelope = if let Some(ref phone) = self.paired_phone {
             self.outbound_seq = next_outbound_seq(self.outbound_seq, now_epoch_ms);
@@ -861,7 +861,19 @@ pub async fn bind_restricted_unix_listener(socket_path: &Path) -> Result<UnixLis
 
 /// Runs the async accept loop on `listener` until cancelled.
 pub async fn serve_listener(listener: UnixListener, state: Arc<Mutex<DaemonState>>) {
-    while let Ok((stream, _addr)) = listener.accept().await {
+    let mut cleanup = tokio::time::interval(std::time::Duration::from_secs(30));
+    cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let connection = tokio::select! {
+            _ = cleanup.tick() => {
+                state.lock().await.approvals.prune(now_epoch_ms());
+                continue;
+            }
+            connection = listener.accept() => connection,
+        };
+        let Ok((stream, _addr)) = connection else {
+            break;
+        };
         let state = Arc::clone(&state);
         tokio::spawn(async move {
             handle_client(stream, state).await;

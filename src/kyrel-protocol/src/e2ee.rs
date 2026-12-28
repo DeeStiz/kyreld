@@ -15,7 +15,7 @@ use aws_lc_rs::{
 };
 use base64ct::{Base64, Encoding};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 /// Default expiry window for approval push envelopes (10 minutes).
@@ -538,15 +538,34 @@ pub struct ApprovalDecisionPayload {
 #[derive(Debug, Default)]
 pub struct SingleUseApprovalLedger {
     pending: BTreeMap<String, ApprovalRequestPayload>,
-    consumed: BTreeSet<String>,
+    consumed: BTreeMap<String, u64>,
     resolved: BTreeMap<String, ApprovalDecisionPayload>,
 }
 
 impl SingleUseApprovalLedger {
-    pub fn register_request(&mut self, req: ApprovalRequestPayload) {
-        if !self.consumed.contains(&req.request_id) {
-            self.pending.insert(req.request_id.clone(), req);
+    /// Drop expired previews. Keep decisions and replay markers through the
+    /// request deadline plus one full TTL for hooks polling near expiry.
+    pub fn prune(&mut self, now_epoch_ms: u64) {
+        self.pending.retain(|id, req| {
+            if req.is_expired(now_epoch_ms) {
+                self.consumed.insert(id.clone(), req.expires_at_epoch_ms);
+                false
+            } else {
+                true
+            }
+        });
+        self.consumed
+            .retain(|_, expiry| now_epoch_ms <= expiry.saturating_add(DEFAULT_APPROVAL_TTL_MS));
+        self.resolved.retain(|id, _| self.consumed.contains_key(id));
+    }
+
+    pub fn register_request(&mut self, req: ApprovalRequestPayload) -> Result<(), String> {
+        if self.consumed.contains_key(&req.request_id) || self.pending.contains_key(&req.request_id)
+        {
+            return Err("duplicate approval request ID".into());
         }
+        self.pending.insert(req.request_id.clone(), req);
+        Ok(())
     }
 
     pub fn pending_requests(&self, now_epoch_ms: u64) -> Vec<ApprovalRequestPayload> {
@@ -562,7 +581,7 @@ impl SingleUseApprovalLedger {
         decision: ApprovalDecisionPayload,
         now_epoch_ms: u64,
     ) -> Result<ApprovalDecisionPayload, String> {
-        if self.consumed.contains(&decision.request_id) {
+        if self.consumed.contains_key(&decision.request_id) {
             return Err(format!(
                 "approval request '{}' has already been decided (duplicate ignored)",
                 decision.request_id
@@ -573,9 +592,10 @@ impl SingleUseApprovalLedger {
             .get(&decision.request_id)
             .ok_or_else(|| format!("unknown approval request '{}'", decision.request_id))?;
 
+        let expiry = req.expires_at_epoch_ms;
         if req.is_expired(now_epoch_ms) {
             self.pending.remove(&decision.request_id);
-            self.consumed.insert(decision.request_id.clone());
+            self.consumed.insert(decision.request_id.clone(), expiry);
             return Err(format!(
                 "approval request '{}' expired; agent remains blocked",
                 decision.request_id
@@ -597,7 +617,7 @@ impl SingleUseApprovalLedger {
         }
 
         self.pending.remove(&decision.request_id);
-        self.consumed.insert(decision.request_id.clone());
+        self.consumed.insert(decision.request_id.clone(), expiry);
         self.resolved
             .insert(decision.request_id.clone(), decision.clone());
         Ok(decision)
@@ -605,8 +625,9 @@ impl SingleUseApprovalLedger {
 
     /// Stops a request from being decided once its agent has stopped waiting.
     pub fn withdraw(&mut self, request_id: &str) {
-        if self.pending.remove(request_id).is_some() {
-            self.consumed.insert(request_id.to_string());
+        if let Some(req) = self.pending.remove(request_id) {
+            self.consumed
+                .insert(request_id.to_string(), req.expires_at_epoch_ms);
         }
     }
 
@@ -730,6 +751,58 @@ mod tests {
     }
 
     #[test]
+    fn ledger_releases_previews_and_bounds_decision_history() {
+        let mut ledger = SingleUseApprovalLedger::default();
+        let request = |id: &str, now| {
+            ApprovalRequestPayload::from_provider(
+                id,
+                "session",
+                "host",
+                &AgentProvider::ClaudeCode,
+                "run",
+                Some("ls".into()),
+                false,
+                0,
+                now,
+            )
+        };
+        for id in ["pending", "withdrawn", "answered"] {
+            ledger.register_request(request(id, 0)).unwrap();
+        }
+        let expiry = DEFAULT_APPROVAL_TTL_MS;
+        ledger.withdraw("withdrawn");
+        let decision = ApprovalDecisionPayload {
+            request_id: "answered".into(),
+            decision: SignedDecisionKind::Deny,
+            comment: None,
+            decided_at_epoch_ms: expiry,
+            unlocked_in_app_biometric_verified: false,
+        };
+        ledger
+            .apply_verified_decision(decision.clone(), expiry)
+            .unwrap();
+        ledger
+            .register_request(request("recent", expiry + 1))
+            .unwrap();
+        ledger.prune(expiry + 1);
+        assert_eq!(ledger.pending.len(), 1);
+        assert!(ledger.pending.contains_key("recent"));
+        assert_eq!(ledger.decision_for("answered"), Some(&decision));
+        for id in ["pending", "withdrawn", "answered", "recent"] {
+            assert!(ledger.register_request(request(id, expiry + 1)).is_err());
+        }
+        ledger.prune(3 * expiry + 2);
+        assert!(
+            ledger.pending.is_empty() && ledger.resolved.is_empty() && ledger.consumed.is_empty()
+        );
+        assert!(
+            ledger
+                .apply_verified_decision(decision, 2 * expiry + 2)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn single_use_ledger_blocks_lock_screen_prod_approval_and_duplicates() {
         let mut ledger = SingleUseApprovalLedger::default();
         let req = ApprovalRequestPayload::from_provider(
@@ -743,7 +816,7 @@ mod tests {
             2,
             10_000,
         );
-        ledger.register_request(req);
+        ledger.register_request(req).unwrap();
 
         // Attempt lock-screen approval without biometric in-app unlock -> rejected, still pending!
         let lock_screen_attempt = ApprovalDecisionPayload {

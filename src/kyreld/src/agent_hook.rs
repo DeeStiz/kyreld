@@ -543,6 +543,9 @@ mod tests {
         assert!(risk("Bash", json!({ "command": "rm -rf /" })) >= 2);
         for command in [
             "rm '-rf' /tmp/project",
+            r#"echo "$(rm -rf /tmp/project)""#,
+            "echo \u{60}pwd\u{60}",
+            "cat <(printf test)",
             "git -C /work/repo push --force",
             "sudo -u root rm -rf /tmp/project",
             "env -i rm -rf /tmp/project",
