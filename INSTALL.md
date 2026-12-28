@@ -16,6 +16,8 @@ kyreld status
 
 ## 2. Pair your phone
 
+New pairings use a random key ID. Upgrading preserves existing IDs. If your old ID contains a host label, the relay can see that label in reply metadata. Stop the daemon and pair again to replace the old identity.
+
 ```sh
 kyreld pair
 kyreld serve

@@ -46,6 +46,15 @@ pub struct HybridPublicBundle {
 }
 
 impl HybridKeypairBundle {
+    /// Host key IDs travel outside the encrypted payload. Keep them independent of labels.
+    pub fn generate_host() -> Result<Self, String> {
+        let mut id = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut id)
+            .map_err(|_| "failed to sample host key ID".to_string())?;
+        Self::generate(format!("host-{:032x}", u128::from_be_bytes(id)))
+    }
+
     /// Generates a fresh FIPS/PQC hybrid keypair (`ML-KEM-768` + `X25519` + `Ed25519`)
     /// plus a random rotating 192-bit `routing_token`.
     pub fn generate(key_id: impl Into<String>) -> Result<Self, String> {

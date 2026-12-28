@@ -91,7 +91,7 @@ impl DaemonState {
         relay: PushRelayKind,
     ) -> Result<Self, String> {
         let host_label = host_label.into();
-        let host_keypair = HybridKeypairBundle::generate(format!("host-{host_label}"))?;
+        let host_keypair = HybridKeypairBundle::generate_host()?;
         Ok(Self {
             host_label,
             is_production_host,

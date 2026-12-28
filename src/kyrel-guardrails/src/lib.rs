@@ -105,7 +105,10 @@ fn command_index(tokens: &[&str]) -> Option<usize> {
             continue;
         }
         let wrapper = executable_name(token);
-        if !matches!(wrapper, "sudo" | "doas" | "env" | "nohup") {
+        if !matches!(
+            wrapper,
+            "sudo" | "doas" | "env" | "nohup" | "command" | "exec" | "builtin"
+        ) {
             return Some(i);
         }
         i += 1;
@@ -116,6 +119,8 @@ fn command_index(tokens: &[&str]) -> Option<usize> {
             i += 1;
             match (wrapper, option) {
                 (_, "--") => break,
+                ("command", "-v") => return Some(tokens.len()), // -v and -V only query names
+                ("command", "-p") | ("exec", "-c" | "-l") => {}
                 ("sudo" | "doas", "-u")
                 | ("sudo", "-g" | "--user" | "--group")
                 | ("env", "-u" | "--unset" | "-C" | "--chdir") => {
@@ -921,6 +926,9 @@ mod tests {
             "/usr/bin/env /bin/rm",
             "sudo -u root rm",
             "env -i rm",
+            "command rm",
+            "command -p -- /bin/rm",
+            "builtin command exec rm",
             "/usr/bin/env -i sudo --user root -- /bin/rm",
             "doas -u root nohup rm",
         ] {
@@ -978,6 +986,11 @@ mod tests {
     #[test]
     fn wrapper_flags_are_not_mistaken_for_commands() {
         let dev = HostSafetyProfile::development("dev-box");
+        assert_eq!(analyze_command("command -v rm", &dev).risk, RiskLevel::Safe);
+        assert_eq!(
+            analyze_command("command -p rm -rf /", &dev).risk,
+            RiskLevel::Critical
+        );
         assert_eq!(
             analyze_command("sudo -u root ls", &dev).risk,
             RiskLevel::Safe

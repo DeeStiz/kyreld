@@ -34,7 +34,7 @@ impl PersistedPairingState {
         if !relay_url.is_empty() {
             crate::relay::validate_relay_url(&relay_url)?;
         }
-        let host_keypair = HybridKeypairBundle::generate(format!("host-{host_label}"))?;
+        let host_keypair = HybridKeypairBundle::generate_host()?;
         let payload = PairingUriPayload::from_host_bundle(
             &host_label,
             &host_keypair.public_bundle(),
@@ -139,4 +139,20 @@ pub fn load_pairing_state(state_dir: &Path) -> Result<Option<PersistedPairingSta
     let state: PersistedPairingState = serde_json::from_str(&raw)
         .map_err(|e| format!("failed to parse '{}': {e}", file_path.display()))?;
     Ok(Some(state))
+}
+
+#[test]
+fn host_ids_are_opaque_and_unique_across_pairings_and_daemon_startup() {
+    let label = "prod-payments-01";
+    let relay = PushRelayKind::UnifiedPush;
+    let pair = || PersistedPairingState::create_new(label, relay, "", 0).unwrap();
+    let first = pair();
+    let second = pair();
+    let daemon = crate::server::DaemonState::new(label, true, relay).unwrap();
+    let id = &first.host_keypair.key_id;
+    assert_eq!(first.pairing_payload().unwrap().key_id, *id);
+    assert!(!id.contains(label));
+    assert!(!daemon.host_keypair.key_id.contains(label));
+    assert_ne!(*id, second.host_keypair.key_id);
+    assert_ne!(*id, daemon.host_keypair.key_id);
 }
