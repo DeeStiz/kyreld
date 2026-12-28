@@ -605,6 +605,7 @@ mod tests {
     struct MockRelayCapture {
         dispatched_requests: Vec<(String, String, String)>, // (path, headers, body)
         queued_replies: Vec<SignedHybridEnvelope>,
+        block_next: Option<tokio::sync::oneshot::Receiver<()>>,
     }
 
     #[test]
@@ -679,10 +680,16 @@ mod tests {
                     let body_str = String::from_utf8_lossy(&body).into_owned();
 
                     if method == "POST" {
-                        cap.lock()
-                            .await
-                            .dispatched_requests
-                            .push((path, headers_str, body_str));
+                        let blocked = {
+                            let mut guard = cap.lock().await;
+                            guard
+                                .dispatched_requests
+                                .push((path, headers_str, body_str));
+                            guard.block_next.take()
+                        };
+                        if let Some(release) = blocked {
+                            let _ = release.await;
+                        }
                         let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
                         let _ = stream.write_all(resp.as_bytes()).await;
                     } else {
@@ -719,38 +726,95 @@ mod tests {
         (format!("http://{addr}"), task)
     }
 
+    async fn receive(capture: &Mutex<MockRelayCapture>, count: usize) -> Vec<SignedHybridEnvelope> {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let locked = capture.lock().await;
+                let messages = &locked.dispatched_requests;
+                if messages.len() >= count {
+                    assert_eq!(messages.len(), count);
+                    return messages
+                        .iter()
+                        .map(|(_, headers, body)| {
+                            assert!(!headers.contains("private-message"));
+                            assert!(!body.contains("private-message"));
+                            let env: SignedHybridEnvelope = serde_json::from_str(body).unwrap();
+                            assert!(headers.contains(&env.routing_token));
+                            env
+                        })
+                        .collect();
+                }
+                drop(locked);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("missing relay deliveries")
+    }
+
+    #[tokio::test]
+    async fn new_rpc_cannot_overtake_a_handoff_waiting_for_http() {
+        use crate::server::{RpcRequest, dispatch_rpc};
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let capture = Arc::new(Mutex::new(MockRelayCapture {
+            block_next: Some(blocked),
+            ..Default::default()
+        }));
+        let (base_url, server) = spawn_loopback_mock_relay(capture.clone()).await;
+        let mut daemon = DaemonState::new("host", false, PushRelayKind::Ntfy).unwrap();
+        let phone = HybridKeypairBundle::generate("phone").unwrap();
+        let id = crate::devices::fingerprint(&phone.public_bundle()).unwrap();
+        daemon.pair_phone(phone.public_bundle()).unwrap();
+        let state = Arc::new(Mutex::new(daemon));
+        let rpc = |method: &str, params| {
+            dispatch_rpc(
+                &state,
+                RpcRequest {
+                    id: "order".into(),
+                    method: method.into(),
+                    params,
+                },
+            )
+        };
+        for request in ["first", "second"] {
+            assert!(rpc("approval.emit", json!({"request_id":request})).await.ok);
+        }
+        state.lock().await.set_relay_client(Arc::new(
+            PushRelayClient::new(RelayConfig::new(
+                PushRelayKind::Ntfy,
+                format!("{base_url}/kyrel-topic"),
+            ))
+            .unwrap(),
+        ));
+        assert!(rpc("devices.handoff", json!({"id":id})).await.ok);
+        let first = receive(&capture, 1).await;
+        // The first POST has reached the relay but has not been acknowledged.
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            rpc("hook.emit", json!({"event":"done"})),
+        )
+        .await
+        .unwrap();
+        assert!(result.ok);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), receive(&capture, 2))
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        let all = receive(&capture, 3).await;
+        assert_eq!(all[0].seq, first[0].seq);
+        assert!(all.windows(2).all(|p| p[0].seq < p[1].seq));
+        assert_eq!(
+            all[2].seq,
+            result.result.unwrap()["envelope"]["seq"].as_u64().unwrap()
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn fanout_and_handoff_use_independent_mailboxes_and_preserve_deadlines() {
         use crate::server::{RpcRequest, dispatch_rpc};
-
-        async fn receive(
-            capture: &Mutex<MockRelayCapture>,
-            count: usize,
-        ) -> Vec<SignedHybridEnvelope> {
-            tokio::time::timeout(Duration::from_secs(4), async {
-                loop {
-                    let locked = capture.lock().await;
-                    let messages = &locked.dispatched_requests;
-                    if messages.len() >= count {
-                        assert_eq!(messages.len(), count);
-                        return messages
-                            .iter()
-                            .map(|(_, headers, body)| {
-                                assert!(!headers.contains("private-message"));
-                                assert!(!body.contains("private-message"));
-                                let env: SignedHybridEnvelope = serde_json::from_str(body).unwrap();
-                                assert!(headers.contains(&env.routing_token));
-                                env
-                            })
-                            .collect();
-                    }
-                    drop(locked);
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("missing relay deliveries")
-        }
 
         let capture = Arc::new(Mutex::new(MockRelayCapture::default()));
         let (base_url, server_task) = spawn_loopback_mock_relay(Arc::clone(&capture)).await;

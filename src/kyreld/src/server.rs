@@ -19,7 +19,7 @@ use kyrel_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -79,6 +79,7 @@ pub struct DaemonState {
     pub devices: Registry,
     enrollment: Option<Instant>,
     handoff: Option<Handoff>,
+    outboxes: BTreeMap<String, VecDeque<SignedHybridEnvelope>>,
     pub outbound_seq: u64,
     pub next_request: u64,
     pub approvals: SingleUseApprovalLedger,
@@ -107,6 +108,7 @@ impl DaemonState {
             devices: Default::default(),
             enrollment: None,
             handoff: None,
+            outboxes: BTreeMap::new(),
             outbound_seq: 0,
             next_request: 0,
             approvals: SingleUseApprovalLedger::default(),
@@ -133,6 +135,7 @@ impl DaemonState {
             devices: persisted.devices,
             enrollment: None,
             handoff: None,
+            outboxes: BTreeMap::new(),
             outbound_seq: 0,
             next_request: 0,
             approvals: SingleUseApprovalLedger::default(),
@@ -212,8 +215,65 @@ impl DaemonState {
             };
             save_pairing_state(dir, &persisted)?;
         }
+        // Clear pending pushes immediately on revocation or a change of recipient. Keep the
+        // worker slot while any in-flight request finishes, even if delivery is re-enabled.
+        for (token, queue) in &mut self.outboxes {
+            if !candidate
+                .recipients()
+                .any(|device| device.routing_token == *token)
+            {
+                queue.clear();
+            }
+        }
         self.devices = candidate;
         Ok(())
+    }
+
+    // The map entry owns a single worker until its queue is drained. Enqueue in the
+    // same critical section that assigns sequence numbers, even across different RPCs.
+    fn queue_deliveries(&mut self, state: &Arc<Mutex<Self>>, pushes: Vec<SignedHybridEnvelope>) {
+        if self.relay_client.is_none() {
+            return;
+        }
+        for envelope in pushes {
+            let token = envelope.routing_token.clone();
+            let queue = self.outboxes.entry(token.clone()).or_insert_with(|| {
+                tokio::spawn(Self::drain_mailbox(Arc::downgrade(state), token));
+                VecDeque::new()
+            });
+            // A slow relay cannot create unbounded work or block SSH approval review.
+            if queue.len() < 256 {
+                queue.push_back(envelope);
+            } else {
+                eprintln!(
+                    "kyreld: relay mailbox full. Pending approvals remain available over SSH"
+                );
+            }
+        }
+    }
+
+    async fn drain_mailbox(state: std::sync::Weak<Mutex<Self>>, token: String) {
+        loop {
+            let (client, envelope) = {
+                let Some(live) = state.upgrade() else { return };
+                let mut guard = live.lock().await;
+                let message = guard.outboxes.get_mut(&token).and_then(VecDeque::pop_front);
+                let Some((client, envelope)) = guard.relay_client.clone().zip(message) else {
+                    guard.outboxes.remove(&token);
+                    return;
+                };
+                if envelope.expires_at_epoch_ms <= now_epoch_ms()
+                    || !guard.devices.recipients().any(|d| d.routing_token == token)
+                {
+                    continue;
+                }
+                (client, envelope)
+            };
+            // No state lock or strong daemon reference is held during a network request.
+            if client.dispatch_envelope(&envelope).await.is_err() {
+                eprintln!("kyreld: relay delivery failed for one device");
+            }
+        }
     }
 
     fn pairing_payload(&self) -> Result<kyrel_protocol::PairingUriPayload, String> {
@@ -561,10 +621,10 @@ pub async fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, req: RpcRequest) -> R
     }
 
     let mut pushes = Vec::new();
-    let response = {
+    {
         let mut guard = state.lock().await;
 
-        match req.method.as_str() {
+        let result = match req.method.as_str() {
             method if method.starts_with("devices.") => {
                 match guard.manage_devices(method, &req.params, &mut pushes) {
                     Ok(data) => RpcResponse::ok(req.id.clone(), data),
@@ -956,47 +1016,10 @@ pub async fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, req: RpcRequest) -> R
                 }
             }
             other => RpcResponse::err(req.id.clone(), format!("unknown RPC method '{other}'")),
-        }
-    };
-
-    // Answer before the relay does. A slow relay must not hold up a request that a phone connected
-    // over SSH can already review.
-    if !pushes.is_empty()
-        && let Some(client) = state.lock().await.relay_client.clone()
-    {
-        // Preserve order for a device when re-delivering pending requests. A slow or broken
-        // mailbox does not hold up another recipient or the private socket response.
-        let mut queues: BTreeMap<String, Vec<SignedHybridEnvelope>> = BTreeMap::new();
-        for env in pushes {
-            queues
-                .entry(env.routing_token.clone())
-                .or_default()
-                .push(env);
-        }
-        for (token, queue) in queues {
-            let client = client.clone();
-            let state = Arc::downgrade(state);
-            tokio::spawn(async move {
-                for envelope in queue {
-                    let Some(live) = state.upgrade() else { break };
-                    if !live
-                        .lock()
-                        .await
-                        .devices
-                        .recipients()
-                        .any(|d| d.routing_token == token)
-                    {
-                        break;
-                    }
-                    if client.dispatch_envelope(&envelope).await.is_err() {
-                        eprintln!("kyreld: relay delivery failed for one device");
-                    }
-                }
-            });
-        }
+        };
+        guard.queue_deliveries(state, pushes);
+        result
     }
-
-    response
 }
 
 async fn handle_client(stream: UnixStream, state: Arc<Mutex<DaemonState>>) {
