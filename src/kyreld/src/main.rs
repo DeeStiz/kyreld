@@ -635,7 +635,7 @@ async fn execute(cmd: Command) -> Result<String, String> {
                     ));
                 }
 
-                let listener = bind_restricted_unix_listener(&PathBuf::from(&socket_path))?;
+                let listener = bind_restricted_unix_listener(&PathBuf::from(&socket_path)).await?;
                 eprintln!(
                     "kyreld listening on unix://{} (0600, relay={})",
                     socket_path,
@@ -862,6 +862,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn socket_startup_protects_existing_paths_and_recovers_stale_sockets() {
+        let dir = std::env::temp_dir().join(format!("kys-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("s");
+        std::fs::write(&path, b"keep").unwrap();
+        assert!(bind_restricted_unix_listener(&path).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("missing", &path).unwrap();
+        assert!(bind_restricted_unix_listener(&path).await.is_err());
+        assert!(path.is_symlink());
+        std::fs::remove_file(&path).unwrap();
+        let first = bind_restricted_unix_listener(&path).await.unwrap();
+        assert!(bind_restricted_unix_listener(&path).await.is_err());
+        // Consume the liveness probe, then verify a fresh client reaches the original listener.
+        drop(first.accept().await.unwrap());
+        let mut client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        client.write_all(b"ok").await.unwrap();
+        let (mut peer, _) = first.accept().await.unwrap();
+        let mut buf = [0; 2];
+        tokio::io::AsyncReadExt::read_exact(&mut peer, &mut buf)
+            .await
+            .unwrap();
+        assert_eq!(&buf, b"ok");
+        drop(first);
+        drop(bind_restricted_unix_listener(&path).await.unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn unix_socket_e2e_diff_plan_and_signed_pqc_approval_roundtrip() {
         let sock_path = std::env::temp_dir().join(format!(
             "kyreld-test-{}-{}.sock",
@@ -871,7 +901,7 @@ mod tests {
         let state = Arc::new(Mutex::new(
             DaemonState::new("prod-cluster-1", true, PushRelayKind::UnifiedPush).unwrap(),
         ));
-        let listener = bind_restricted_unix_listener(&sock_path).unwrap();
+        let listener = bind_restricted_unix_listener(&sock_path).await.unwrap();
 
         #[cfg(unix)]
         {

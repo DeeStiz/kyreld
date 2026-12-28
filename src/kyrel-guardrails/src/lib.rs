@@ -95,6 +95,46 @@ fn executable_name(token: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
 }
 
+// Return None for ambiguous wrapper syntax. Never classify an option value
+// as the executable, since that could lower the approval requirement.
+fn command_index(tokens: &[&str]) -> Option<usize> {
+    let mut i = 0;
+    while let Some(&token) = tokens.get(i) {
+        if token.contains('=') && !token.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        let wrapper = executable_name(token);
+        if !matches!(wrapper, "sudo" | "doas" | "env" | "nohup") {
+            return Some(i);
+        }
+        i += 1;
+        while let Some(&option) = tokens.get(i) {
+            if !option.starts_with('-') {
+                break;
+            }
+            i += 1;
+            match (wrapper, option) {
+                (_, "--") => break,
+                ("sudo" | "doas", "-u")
+                | ("sudo", "-g" | "--user" | "--group")
+                | ("env", "-u" | "--unset" | "-C" | "--chdir") => {
+                    let value = tokens.get(i)?;
+                    if value.contains(['\'', '"', '\\']) {
+                        return None;
+                    }
+                    i += 1;
+                }
+                ("env", "-" | "-i" | "--ignore-environment")
+                | ("sudo", "-n" | "-E" | "-H" | "--non-interactive")
+                | ("doas", "-n") => {}
+                _ => return None,
+            }
+        }
+    }
+    Some(i)
+}
+
 /// Deterministically evaluates a shell command before sending it to a remote PTY.
 pub fn analyze_command(command: &str, host: &HostSafetyProfile) -> CommandEvaluation {
     let trimmed = command.trim();
@@ -130,19 +170,14 @@ pub fn analyze_command(command: &str, host: &HostSafetyProfile) -> CommandEvalua
         if tokens.is_empty() {
             continue;
         }
-        // Skip leading sudo / doas / env prefixes
-        let mut idx = 0;
-        while idx < tokens.len()
-            && (matches!(
-                executable_name(tokens[idx]),
-                "sudo" | "doas" | "nohup" | "env"
-            ) || tokens[idx].starts_with('-')
-                && idx > 0
-                && executable_name(tokens[idx - 1]) == "sudo"
-                || tokens[idx].contains('='))
-        {
-            idx += 1;
-        }
+        let Some(idx) = command_index(&tokens) else {
+            matched.push(MatchedRule {
+                rule_id: "shell.ambiguous_wrapper",
+                risk: RiskLevel::Destructive,
+                reason: "Review the wrapped command in the app",
+            });
+            continue;
+        };
         if idx >= tokens.len() {
             continue;
         }
@@ -806,12 +841,33 @@ mod tests {
             "'/usr/bin/rm'",
             "/usr/bin/sudo /bin/rm",
             "/usr/bin/env /bin/rm",
+            "sudo -u root rm",
+            "env -i rm",
+            "/usr/bin/env -i sudo --user root -- /bin/rm",
+            "doas -u root nohup rm",
         ] {
             assert_eq!(
                 analyze_command(&format!("{prefix} -rf ./dist"), &dev).risk,
                 RiskLevel::Destructive
             );
         }
+    }
+
+    #[test]
+    fn wrapper_flags_are_not_mistaken_for_commands() {
+        let dev = HostSafetyProfile::development("dev-box");
+        assert_eq!(
+            analyze_command("sudo -u root ls", &dev).risk,
+            RiskLevel::Safe
+        );
+        assert_eq!(
+            analyze_command("env -i rm -rf /", &dev).risk,
+            RiskLevel::Critical
+        );
+        assert_eq!(
+            analyze_command("env -S 'rm -rf ./dist'", &dev).risk,
+            RiskLevel::Destructive
+        );
     }
 
     #[test]

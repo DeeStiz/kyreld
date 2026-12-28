@@ -321,7 +321,7 @@ mod tests {
     }
 
     impl Fixture {
-        fn new(paired: bool) -> Self {
+        async fn new(paired: bool) -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!("kyh-{}-{id}", std::process::id()));
@@ -333,7 +333,7 @@ mod tests {
                 daemon.pair_phone(phone.public_bundle());
             }
             let state = Arc::new(Mutex::new(daemon));
-            let listener = bind_restricted_unix_listener(&socket).unwrap();
+            let listener = bind_restricted_unix_listener(&socket).await.unwrap();
             let server = tokio::spawn(serve_listener(listener, Arc::clone(&state)));
             Self {
                 dir,
@@ -395,7 +395,7 @@ mod tests {
             (SignedDecisionKind::ApproveOnce, "allow"),
             (SignedDecisionKind::Deny, "deny"),
         ] {
-            let fixture = Fixture::new(true);
+            let fixture = Fixture::new(true).await;
             let stdin = input("Bash", json!({ "command": "cargo test" }));
             let (output, answered) = tokio::join!(
                 fixture.ask(&stdin, Duration::from_secs(10)),
@@ -412,7 +412,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unresponsive_relay_does_not_delay_the_decision() {
-        let fixture = Fixture::new(true);
+        let fixture = Fixture::new(true).await;
         // Connections are queued but never answered.
         let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", relay.local_addr().unwrap());
@@ -435,7 +435,7 @@ mod tests {
 
     #[tokio::test]
     async fn destructive_command_is_not_approved_without_unlock() {
-        let fixture = Fixture::new(true);
+        let fixture = Fixture::new(true).await;
         let stdin = input("Bash", json!({ "command": "rm -rf /" }));
         let (output, answered) = tokio::join!(
             fixture.ask(&stdin, Duration::from_secs(1)),
@@ -449,7 +449,7 @@ mod tests {
     async fn timeout_cancellation_and_missing_phone_defer_and_withdraw() {
         let stdin = input("Bash", json!({ "command": "cargo test" }));
         for (paired, wait, cancel) in [(true, 0, false), (true, 10, true), (false, 10, false)] {
-            let fixture = Fixture::new(paired);
+            let fixture = Fixture::new(paired).await;
             let cancelled = async move {
                 if !cancel {
                     pending::<()>().await;
@@ -473,7 +473,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_answers_withdraw_only_the_settled_request() {
-        let fixture = Fixture::new(true);
+        let fixture = Fixture::new(true).await;
         let first = input("Bash", json!({ "command": "cargo test" }));
         let second = input("Bash", json!({ "command": "cargo build" }));
         let settle = async {
@@ -541,6 +541,13 @@ mod tests {
         };
         assert_eq!(risk("Bash", json!({ "command": "ls" })), 0);
         assert!(risk("Bash", json!({ "command": "rm -rf /" })) >= 2);
+        for command in [
+            "sudo -u root rm -rf /tmp/project",
+            "env -i rm -rf /tmp/project",
+            "sudo --unknown rm -rf /tmp/project",
+        ] {
+            assert!(risk("Bash", json!({ "command": command })) >= 2);
+        }
         for separator in [" & ", "&", " && ", " || ", " | ", ";"] {
             let command = format!("true{separator}/bin/rm -rf /tmp/project");
             assert!(risk("Bash", json!({ "command": command })) >= 2);

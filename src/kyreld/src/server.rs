@@ -793,9 +793,47 @@ async fn handle_client(stream: UnixStream, state: Arc<Mutex<DaemonState>>) {
 }
 
 /// Binds a `0o600` Unix-domain socket and accepts JSON-RPC client connections.
-pub fn bind_restricted_unix_listener(socket_path: &Path) -> Result<UnixListener, String> {
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(socket_path);
+pub async fn bind_restricted_unix_listener(socket_path: &Path) -> Result<UnixListener, String> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    // Serialize stale socket recovery by directory. Leave a busy or
+    // inaccessible listener alone, including on timeout or permission errors.
+    let mut recovery_lock = None;
+    match socket_path.symlink_metadata() {
+        Ok(original) if original.file_type().is_socket() => {
+            let parent = socket_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let dir = std::fs::File::open(parent).map_err(|e| e.to_string())?;
+            dir.try_lock()
+                .map_err(|e| format!("cannot lock socket directory: {e}"))?;
+            recovery_lock = Some(dir);
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                UnixStream::connect(socket_path),
+            )
+            .await
+            {
+                Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => {}
+                Ok(Ok(_)) => {
+                    return Err(format!(
+                        "a daemon is already listening on {}",
+                        socket_path.display()
+                    ));
+                }
+                _ => return Err("cannot confirm that the existing socket is stale".into()),
+            }
+            let current = socket_path.symlink_metadata().map_err(|e| e.to_string())?;
+            if (current.dev(), current.ino()) != (original.dev(), original.ino()) {
+                return Err("socket changed during startup".into());
+            }
+            std::fs::remove_file(socket_path).map_err(|e| format!("remove stale socket: {e}"))?;
+        }
+        Ok(_) => return Err("socket path already exists and is not a socket".into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("inspect socket path: {e}")),
     }
     let listener = UnixListener::bind(socket_path).map_err(|e| {
         format!(
@@ -817,6 +855,7 @@ pub fn bind_restricted_unix_listener(socket_path: &Path) -> Result<UnixListener,
         )?;
     }
 
+    drop(recovery_lock);
     Ok(listener)
 }
 
