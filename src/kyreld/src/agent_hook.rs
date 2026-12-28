@@ -549,6 +549,10 @@ mod tests {
             "git -C /work/repo push --force",
             "sudo -u root rm -rf /tmp/project",
             "env -i rm -rf /tmp/project",
+            "eval rm -rf /tmp/project",
+            "builtin eval 'rm -rf /tmp/project'",
+            "env bash -c 'rm -rf /tmp/project'",
+            "source ./tasks.sh",
             "sudo --unknown rm -rf /tmp/project",
         ] {
             assert!(risk("Bash", json!({ "command": command })) >= 2);

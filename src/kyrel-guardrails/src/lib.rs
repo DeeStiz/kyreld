@@ -242,6 +242,16 @@ pub fn analyze_command(command: &str, host: &HostSafetyProfile) -> CommandEvalua
         let args = &tokens[idx + 1..];
 
         match cmd {
+            // These commands interpret another script or command string. The outer
+            // token stream cannot establish the risk of what they will run.
+            "eval" | "source" | "." | "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "ash"
+            | "csh" | "tcsh" => {
+                matched.push(MatchedRule {
+                    rule_id: "shell.indirect_execution",
+                    risk: RiskLevel::Destructive,
+                    reason: "Review shell execution in the app",
+                });
+            }
             "rm" => {
                 let has_recursive = args.iter().any(|a| {
                     *a == "--recursive"

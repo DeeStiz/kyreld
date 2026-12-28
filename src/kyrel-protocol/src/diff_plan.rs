@@ -85,13 +85,13 @@ fn quoted_path(raw: &str) -> Option<(String, &str)> {
     None
 }
 
-fn git_path(raw: &str) -> String {
+fn git_path(raw: &str, prefix: &str) -> String {
     let decoded = quoted_path(raw);
     let name = match &decoded {
         Some((path, "")) if !path.chars().any(crate::trust::hides_content) => path.as_str(),
         _ => raw,
     };
-    name.strip_prefix("b/").unwrap_or(name).to_owned()
+    name.strip_prefix(prefix).unwrap_or(name).to_owned()
 }
 
 /// Parses standard `git diff` / unified diff output into structured files, hunks, and line numbers.
@@ -99,6 +99,7 @@ pub fn parse_unified_diff(ref_id: impl Into<String>, raw_diff: &str) -> UnifiedD
     let mut files: Vec<DiffFile> = Vec::new();
     let mut current_file: Option<DiffFile> = None;
     let mut current_hunk: Option<DiffHunk> = None;
+    let mut old_path = None;
     let mut old_ln = 0u32;
     let mut new_ln = 0u32;
     let mut remaining = (0u32, 0u32);
@@ -119,6 +120,7 @@ pub fn parse_unified_diff(ref_id: impl Into<String>, raw_diff: &str) -> UnifiedD
     for line in raw_diff.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             flush_file(&mut files, &mut current_file, &mut current_hunk);
+            old_path = None;
             let destination = if rest.starts_with('"') {
                 quoted_path(rest).map(|(_, tail)| tail.trim_start())
             } else {
@@ -130,7 +132,7 @@ pub fn parse_unified_diff(ref_id: impl Into<String>, raw_diff: &str) -> UnifiedD
                     })
                     .or_else(|| rest.split_once(' ').map(|(_, new)| new))
             };
-            let path = git_path(destination.unwrap_or("unknown"));
+            let path = git_path(destination.unwrap_or("unknown"), "b/");
             current_file = Some(DiffFile {
                 path,
                 additions: 0,
@@ -140,7 +142,15 @@ pub fn parse_unified_diff(ref_id: impl Into<String>, raw_diff: &str) -> UnifiedD
         } else if current_hunk.is_none()
             && let Some(rest) = line.strip_prefix("+++ ")
         {
-            let path = git_path(rest.split('\t').next().unwrap_or(rest));
+            let path = git_path(rest.split('\t').next().unwrap_or(rest), "b/");
+            // Plain unified deletions have no Git preamble or destination.
+            let old = old_path.take();
+            let path = if path == "/dev/null" {
+                let Some(old) = old else { continue };
+                git_path(old, "a/")
+            } else {
+                path
+            };
             if path != "/dev/null" {
                 if let Some(ref mut f) = current_file {
                     f.path = path;
@@ -153,13 +163,16 @@ pub fn parse_unified_diff(ref_id: impl Into<String>, raw_diff: &str) -> UnifiedD
                     });
                 }
             }
-        } else if current_hunk.is_none() && line.starts_with("--- ") {
+        } else if current_hunk.is_none()
+            && let Some(rest) = line.strip_prefix("--- ")
+        {
             if current_file
                 .as_ref()
                 .is_some_and(|file| !file.hunks.is_empty())
             {
                 flush_file(&mut files, &mut current_file, &mut current_hunk);
             }
+            old_path = Some(rest.split('\t').next().unwrap_or(rest));
         } else if line.starts_with("@@ ") {
             flush_hunk(&mut current_file, &mut current_hunk);
             let mut ranges = line.split_whitespace().skip(1).map(parse_hunk_range);
@@ -323,8 +336,20 @@ mod tests {
             file.hunks[0].lines[0].quote_reference(&file.path),
             "café file.txt:1"
         );
-        assert_eq!(git_path(r#""b/a\"b\\c""#), "a\"b\\c");
-        assert_eq!(git_path(r#""b/\377""#), r#""b/\377""#);
+        assert_eq!(git_path(r#""b/a\"b\\c""#, "b/"), "a\"b\\c");
+        assert_eq!(git_path(r#""b/\377""#, "b/"), r#""b/\377""#);
+    }
+
+    #[test]
+    fn ordinary_deletions_keep_the_old_path_and_lines() {
+        let raw = "--- old.txt\told\n+++ /dev/null\tnew\n@@ -1 +0,0 @@\n-removed\n--- a/next\n+++ /dev/null\n@@ -3 +0,0 @@\n-gone";
+        let doc = parse_unified_diff("deleted", raw);
+        assert_eq!(doc.summary, "2 files (+0, -2)");
+        assert_eq!(doc.files[0].path, "old.txt");
+        assert_eq!(doc.files[1].path, "next");
+        let line = &doc.files[1].hunks[0].lines[0];
+        assert_eq!((line.old_line, line.new_line), (Some(3), None));
+        assert_eq!(line.text, "gone");
     }
 
     #[test]
